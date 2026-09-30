@@ -43,24 +43,26 @@ SECTIONS = [
         "title": "1. 基础事实",
         "description": "先把身份、价格、期限、余额和条款摸清，系统带入值仍需核对来源。",
         "items": [
-            {"id": "bond_identity", "label": "债券与正股身份", "type": "text", "required": True,
-             "help": "核对债券代码/名称、正股代码/名称和交易市场。"},
-            {"id": "bond_price", "label": "转债现价", "type": "number", "required": True,
-             "help": "记录每百元面值价格及精确行情时间。"},
-            {"id": "conversion_price", "label": "最新转股价", "type": "number", "required": True,
-             "help": "以最新生效的转股价公告为准。"},
-            {"id": "maturity_date", "label": "到期日", "type": "date", "required": True,
-             "help": "核对募集说明书及后续公告。"},
-            {"id": "remaining_years", "label": "剩余期限（年）", "type": "number", "required": True,
-             "help": "按核查日到到期日计算。"},
-            {"id": "remaining_balance", "label": "剩余余额（亿元）", "type": "number", "required": True,
-             "help": "注明余额对应的日期，不能用原发行规模代替。"},
-            {"id": "pretax_ytm", "label": "税前到期收益率（%）", "type": "number", "required": True,
-             "help": "核对价格、剩余现金流和到期赎回口径。"},
+            {"id": "bond_identity", "label": "债券与正股身份", "type": "text", "required": False, "auto_only": True,
+             "help": "核对债券代码/名称、正股代码/名称和交易市场。", "rule": "身份字段需与行情和公告一致；无固定数值门槛。"},
+            {"id": "bond_price", "label": "转债现价", "type": "number", "required": False, "auto_only": True,
+             "help": "记录每百元面值价格及精确行情时间。", "rule": "与理性、感性和市场底部比较；价格本身不构成安全判断。"},
+            {"id": "conversion_price", "label": "最新转股价", "type": "number", "required": False, "auto_only": True,
+             "help": "以最新生效的转股价公告为准。", "rule": "必须是最新生效口径；无固定数值门槛。"},
+            {"id": "maturity_date", "label": "到期日", "type": "date", "required": False, "auto_only": True,
+             "help": "核对募集说明书及后续公告。", "rule": "标的应仍在存续期；已到期或已退市不得作为候选。"},
+            {"id": "remaining_years", "label": "剩余期限（年）", "type": "number", "required": False, "auto_only": True,
+             "help": "按核查日到到期日计算。", "rule": "小卡叔初筛要求：剩余期限 ≥ 1.5 年；低于此值不通过初筛。"},
+            {"id": "remaining_balance", "label": "剩余余额（亿元）", "type": "number", "required": False, "auto_only": True,
+             "help": "注明余额对应的日期，不能用原发行规模代替。", "rule": "小卡叔初筛要求：剩余规模 ≤ 3 亿元；同时人工判断成交容量。"},
+            {"id": "pretax_ytm", "label": "税前到期收益率（%）", "type": "number", "required": False, "auto_only": True,
+             "help": "核对价格、剩余现金流和到期赎回口径。", "rule": "小卡叔初筛要求：税前到期收益率 ≥ 0%；正收益不等于信用安全。"},
+            {"id": "bottom_price_reference", "label": "三个底部价格与当前价距离", "type": "text", "required": False, "auto_only": True,
+             "help": "系统根据三个底部计算结果带入理性、感性和市场底部；结果仍需核对现金流、曲线和历史成交依据。", "rule": "当前价距压力底部的损失应可承受；三底接近只表示攻守条件改善，不代表可以买入。"},
             {"id": "rating", "label": "评级、展望与变化", "type": "text", "required": False,
              "help": "评级只作辅助，不能替代偿债能力核查。"},
             {"id": "strong_redeem_status", "label": "强赎状态与计数", "type": "text", "required": True,
-             "help": "核对最新强赎/不强赎公告、计数和重置规则。"},
+             "help": "核对最新强赎/不强赎公告、计数和重置规则。", "rule": "不得处于强赎中或临近强赎；窗口和公告必须可验证。"},
             {"id": "putback_revision_status", "label": "回售与下修状态", "type": "text", "required": True,
              "help": "记录回售权利、下修条款和已披露决定。"},
         ],
@@ -176,6 +178,8 @@ def validate_review_items(raw_items: Any) -> dict[str, dict[str, Any]]:
             raise ValueError(f"{item_id}：核查内容必须是对象")
         status = str(raw.get("status") or "missing")
         assessment = str(raw.get("assessment") or "unknown")
+        if ITEMS[item_id].get("auto_only"):
+            assessment = "unknown"
         if status not in FIELD_STATUSES:
             raise ValueError(f"{item_id}：无效资料状态")
         if assessment not in ASSESSMENTS:

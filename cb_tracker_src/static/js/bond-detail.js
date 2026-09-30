@@ -228,6 +228,29 @@ async function loadXiaokashuReview(bondCode) {
     }
     _xiaokashuDefinition = json.definition;
     _xiaokashuItems = { ...(json.auto_fill || {}), ...((json.review && json.review.items) || {}) };
+    const bottomCalculation = json.bottom_analysis && json.bottom_analysis.calculation;
+    const bottomItems = bottomCalculation
+      ? (bottomCalculation.rational_bottom_scenarios || []).map(item => {
+          const distance = item.pretax_distance != null ? `，距当前价 ${Number(item.pretax_distance).toFixed(2)}` : '';
+          return `${item.label} ${Number(item.pretax_rational_bottom_price).toFixed(2)}元${distance}`;
+        }).concat([
+          bottomCalculation.sentimental && bottomCalculation.sentimental.low != null && bottomCalculation.sentimental.high != null
+            ? `感性区间 ${Number(bottomCalculation.sentimental.low).toFixed(2)}—${Number(bottomCalculation.sentimental.high).toFixed(2)}元`
+            : '',
+          bottomCalculation.market && bottomCalculation.market.low_price != null
+            ? `市场最低 ${Number(bottomCalculation.market.low_price).toFixed(2)}元（${bottomCalculation.market.low_date || '-'}）`
+            : '',
+        ]).filter(Boolean).join('；')
+      : '尚未生成三个底部计算结果';
+    _xiaokashuItems.bottom_price_reference = {
+      value: bottomItems,
+      as_of: _bottomToday(),
+      source: '三个底部计算面板（系统带入，待核验）',
+      status: 'provided',
+      assessment: 'unknown',
+      note: '',
+      reason: '',
+    };
     loading.style.display = 'none';
     renderXiaokashuReview(json.review);
     _xiaokashuLoaded = true;
@@ -246,23 +269,25 @@ function renderXiaokashuReview(review) {
       };
       const inputType = item.type === 'date' ? 'date' : (item.type === 'number' ? 'number' : 'text');
       const hardBadge = item.hard_gate ? '<span class="xks-hard-badge">硬伤项</span>' : '';
+      const autoOnlyBadge = item.auto_only ? '<span class="xks-auto-badge">系统字段·可手填，不阻塞</span>' : '';
       const autoBadge = value.status === 'provided' && String(value.source || '').includes('自动带入')
         ? '<span class="xks-auto-badge">系统带入·待核验</span>' : '';
+      const assessmentControl = item.auto_only ? '' : `<label>风险判断
+              <select class="xks-assessment" onchange="onXiaokashuItemChange()">${_xksSelectOptions(def.assessments, value.assessment || 'unknown')}</select>
+            </label>`;
       return `
         <div class="xks-item${item.hard_gate ? ' hard-gate' : ''}" data-xks-item="${_xksEscape(item.id)}">
           <div class="xks-item-heading">
-            <div><strong>${_xksEscape(item.label)}</strong>${item.required ? '<span class="xks-required">必查</span>' : ''}${hardBadge}${autoBadge}</div>
-            <span class="xks-item-help">${_xksEscape(item.help || '')}</span>
+            <div><strong>${_xksEscape(item.label)}</strong>${item.required ? '<span class="xks-required">必查</span>' : ''}${hardBadge}${autoOnlyBadge}${autoBadge}</div>
+            <span class="xks-item-help">${_xksEscape(item.help || '')}<br><strong>小卡叔要求：</strong>${_xksEscape(item.rule || '按上述证据核查；无固定数值门槛时填写判断依据。')}</span>
           </div>
           <div class="xks-item-grid">
             <label>资料状态
               <select class="xks-status" onchange="onXiaokashuItemChange()">${_xksSelectOptions(def.statuses, value.status || 'missing')}</select>
             </label>
-            <label>风险判断
-              <select class="xks-assessment" onchange="onXiaokashuItemChange()">${_xksSelectOptions(def.assessments, value.assessment || 'unknown')}</select>
-            </label>
+            ${assessmentControl}
             <label class="xks-value-field">核查值
-              <input class="xks-value" type="${inputType}" step="any" value="${_xksEscape(value.value)}" oninput="onXiaokashuItemChange()" />
+              <input class="xks-value" type="${inputType}" step="any" value="${_xksEscape(value.value)}" placeholder="${item.auto_only ? '系统无数据时可手动填写' : ''}" oninput="onXiaokashuItemChange()" />
             </label>
             <label>数据时间/报告期
               <input class="xks-as-of" type="text" value="${_xksEscape(value.as_of)}" placeholder="日期、精确行情时间或报告期" oninput="onXiaokashuItemChange()" />
@@ -320,7 +345,7 @@ function collectXiaokashuItems() {
     items[id] = {
       value,
       status: el.querySelector('.xks-status').value,
-      assessment: el.querySelector('.xks-assessment').value,
+      assessment: el.querySelector('.xks-assessment')?.value || 'unknown',
       as_of: el.querySelector('.xks-as-of').value,
       source: el.querySelector('.xks-source').value.trim(),
       note: el.querySelector('.xks-note').value.trim(),
@@ -376,7 +401,7 @@ function onXiaokashuItemChange() {
   });
   document.querySelectorAll('[data-xks-item]').forEach(el => {
     const status = el.querySelector('.xks-status').value;
-    el.classList.toggle('is-hard-risk', el.querySelector('.xks-assessment').value === 'hard_risk');
+    el.classList.toggle('is-hard-risk', el.querySelector('.xks-assessment')?.value === 'hard_risk');
     el.querySelector('.xks-reason-field').classList.toggle('is-required', ['not_announced', 'not_applicable'].includes(status));
   });
 }
@@ -1343,6 +1368,7 @@ async function saveBottomAnalysis() {
       return;
     }
     renderBottomAnalysisCalc(_bottomBondInfo, json.bottom_analysis || {});
+    _xiaokashuLoaded = false;
     alert('三个底部数据已保存并计算');
   } catch (e) {
     alert('底部计算失败：' + e.message);
@@ -1360,6 +1386,7 @@ async function resetBottomAnalysis() {
       return;
     }
     renderBottomAnalysisCalc(_bottomBondInfo, {});
+    _xiaokashuLoaded = false;
   } catch (e) {
     alert('重置失败：' + e.message);
   }

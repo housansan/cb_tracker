@@ -161,11 +161,11 @@ class XiaokashuReviewTests(unittest.TestCase):
         self.assertEqual("complete", summarize_review(complete)["status"])
 
         provided = dict(complete)
-        provided["bond_price"] = valid_item(100, status="provided")
+        provided["repayment_path"] = valid_item("待核对", status="provided")
         self.assertEqual("manual_review", summarize_review(provided)["status"])
 
         incomplete = dict(complete)
-        incomplete["bond_price"] = {
+        incomplete["repayment_path"] = {
             **valid_item(100), "status": "missing", "value": "", "source": "", "as_of": ""
         }
         self.assertEqual("incomplete", summarize_review(incomplete)["status"])
@@ -197,6 +197,19 @@ class XiaokashuReviewTests(unittest.TestCase):
         self.assertTrue(all(item["status"] == "provided" for item in auto.values()))
         self.assertTrue(all(item["assessment"] == "unknown" for item in auto.values()))
         self.assertEqual("2028-12-31", auto["maturity_date"]["value"])
+
+    def test_auto_filled_objective_fields_do_not_block_review(self):
+        items = complete_required_items()
+        items.pop("bond_identity", None)
+        items["bond_price"] = valid_item(100, status="provided")
+        summary = summarize_review(items)
+        self.assertEqual("complete", summary["status"])
+        self.assertNotIn("bond_price", summary["incomplete"])
+
+    def test_auto_only_field_can_be_filled_manually(self):
+        normalized = validate_review_items({"bond_identity": valid_item("用户手填的债券身份")})
+        self.assertEqual("用户手填的债券身份", normalized["bond_identity"]["value"])
+        self.assertEqual("unknown", normalized["bond_identity"]["assessment"])
 
 
 class XiaokashuReviewDbTests(unittest.TestCase):
