@@ -6,6 +6,7 @@ let _sortKey = null;   // 当前排序字段
 let _sortDir = 'asc';  // 'asc' | 'desc'
 let _delistFilter = 'active'; // 'active' | 'delisted' | 'pending' | 'all'
 let _freezeCols = 3; // 冻结前几列：0 | 1 | 2 | 3
+let _xiaokashuOnly = false; // 仅显示通过小卡叔 v1 初筛的候选
 
 let _positions = [];
 let _alerts = [];
@@ -189,6 +190,8 @@ function filterList() {
         (b['正股简称'] || '').toLowerCase().includes(kw);
       if (!match) return false;
     }
+    // 小卡叔初筛由后端统一评估；缺数据(incomplete)不能视为通过。
+    if (_xiaokashuOnly && b.xiaokashu_screen?.status !== 'pass') return false;
     // 信用评级筛选
     if (_selectedRatings.size > 0) {
       if (!_selectedRatings.has(_pureRating(b['信用评级']))) return false;
@@ -385,6 +388,8 @@ function _updateFilterCount() {
   // 检查信用评级
   if (_selectedRatings.size > 0) count++;
 
+  if (_xiaokashuOnly) count++;
+
   // 检查状态
   const delistRadio = document.querySelector('input[name="delistFilter"]:checked');
   if (delistRadio && delistRadio.value !== 'active') count++;
@@ -477,6 +482,7 @@ function renderBondList(bonds) {
     const hasDoubleLow = '双低值' in sample;
     const hasRedeemProgress = '距离强赎线' in sample;
     const hasXiuzheng = '下修博弈' in sample;
+    const hasXiaokashuScreen = 'xiaokashu_screen' in sample;
     // 仅在市状态下显示剩余年限
     const showRemainYears = hasExpireDate && _delistFilter === 'active';
 
@@ -535,6 +541,7 @@ function renderBondList(bonds) {
     if (hasDoubleLow) thead += `<th class="num sortable" onclick="sortList('双低值')">双低值${_sortIcon('双低值')}</th>`;
     if (hasRedeemProgress) thead += `<th class="num sortable" onclick="sortList('距离强赎线')">强赎进度${_sortIcon('距离强赎线')}</th>`;
     if (hasXiuzheng) thead += `<th class="center sortable" onclick="sortList('下修博弈')">下修博弈${_sortIcon('下修博弈')}</th>`;
+    if (hasXiaokashuScreen) thead += '<th class="center">小卡叔初筛</th>';
     if (hasRating) thead += `<th class="center sortable" onclick="sortList('信用评级')">信用评级${_sortIcon('信用评级')}</th>`;
     if (hasRemain) thead += `<th class="num sortable" onclick="sortList('剩余规模')">剩余规模(亿)${_sortIcon('剩余规模')}</th>`;
     if (hasIssueSize) thead += `<th class="num sortable" onclick="sortList('发行规模')">发行规模(亿)${_sortIcon('发行规模')}</th>`;
@@ -629,6 +636,18 @@ function renderBondList(bonds) {
         const xz = b['下修博弈'];
         row += `<td class="center">${xz ? '<span class="pos">是</span>' : '-'}</td>`;
       }
+      if (hasXiaokashuScreen) {
+        const screen = b.xiaokashu_screen || {};
+        const status = ['pass', 'fail', 'incomplete'].includes(screen.status) ? screen.status : 'incomplete';
+        const labels = { pass: '通过', fail: '未通过', incomplete: '数据不足' };
+        const reasons = Array.isArray(screen.reasons) ? screen.reasons.join('；') : '缺少初筛结果';
+        const safeTitle = reasons
+          .replaceAll('&', '&amp;')
+          .replaceAll('"', '&quot;')
+          .replaceAll('<', '&lt;')
+          .replaceAll('>', '&gt;');
+        row += `<td class="center"><span class="xiaokashu-status ${status}" title="${safeTitle}">${labels[status]}</span></td>`;
+      }
       if (hasRating) {
         const r = _pureRating(b['信用评级']) || '-';
         row += `<td class="center"><span class="rating-tag">${r}</span></td>`;
@@ -707,6 +726,7 @@ function renderBondList(bonds) {
 
 // ── 快捷策略筛选 ────────────────────────────────────────────────────
 function setQuickFilter(preset) {
+  _xiaokashuOnly = false;
   // 先重置所有可变数字输入框
   ['priceMin', 'priceMax', 'premiumMin', 'premiumMax', 'convertValueMin', 'convertValueMax',
     'ytmMin', 'ytmMax', 'remainYearsMin', 'remainYearsMax',
@@ -759,6 +779,10 @@ function setQuickFilter(preset) {
       // 大盘债：剩余规模 ≥ 10亿
       document.getElementById('remainScaleMin').value = '10';
       break;
+    case 'xiaokashu':
+      // 后端 v1 初筛：YTM>=0、余额<=3亿、期限>=1.5年、非强赎中/临近强赎。
+      _xiaokashuOnly = true;
+      break;
   }
   // 高亮当前激活的快捷按钮
   document.querySelectorAll('.quick-filter-btn:not(.reset-btn)').forEach(btn => btn.classList.remove('active'));
@@ -768,6 +792,7 @@ function setQuickFilter(preset) {
 
 // ── 重置所有筛选条件 ─────────────────────────────────────────────────
 function resetFilters() {
+  _xiaokashuOnly = false;
   document.getElementById('listSearch').value = '';
   ['priceMin', 'priceMax', 'premiumMin', 'premiumMax', 'convertValueMin', 'convertValueMax',
     'ytmMin', 'ytmMax', 'remainYearsMin', 'remainYearsMax',
@@ -799,5 +824,4 @@ function resetFilters() {
   document.querySelectorAll('.quick-filter-btn').forEach(btn => btn.classList.remove('active'));
   filterList();
 }
-
 

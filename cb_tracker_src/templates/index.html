@@ -312,12 +312,14 @@
         <button class="quick-filter-btn" onclick="setQuickFilter('expire_soon')">到期≤2年</button>
         <button class="quick-filter-btn" onclick="setQuickFilter('small_scale')">小盘 &lt;3亿</button>
         <button class="quick-filter-btn" onclick="setQuickFilter('large_scale')">大盘 ≥10亿</button>
+        <button class="quick-filter-btn xiaokashu-filter-btn" onclick="setQuickFilter('xiaokashu')" title="税前到期收益率≥0、剩余规模≤3亿、剩余期限≥1.5年，并排除强赎中/临近强赎">小卡叔初筛</button>
         <button class="quick-filter-btn reset-btn" onclick="resetFilters()">↺ 重置筛选</button>
       </div>
 
       <!-- 固定列提示 -->
       <div class="filter-hint">
         <span>💡 点击列标题的 📌 可固定/取消固定列</span>
+        <span class="xiaokashu-disclaimer">小卡叔初筛仅用于候选筛选，未核查信用、负债、流动性和重大风险，不构成买入建议。</span>
       </div>
     </div>
     <div id="listContent"><div class="list-loading">正在加载可转债列表...</div></div>
@@ -374,6 +376,12 @@
             </svg>
             公告/热点
           </button>
+          <button class="detail-tab-btn" id="tabBtnXiaokashu" onclick="switchDetailTab('xiaokashu')">
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+              <path d="M9 11l3 3L22 4"/><path d="M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11"/>
+            </svg>
+            小卡叔 SOP
+          </button>
           <button class="detail-tab-btn" id="tabBtnNote" onclick="switchDetailTab('note')">
             <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
               <path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"/>
@@ -397,6 +405,10 @@
         <div class="detail-tab-panel" id="panelNews">
           <div class="news-loading" id="newsLoading">点击「公告/热点」标签加载...</div>
           <div id="newsBody"></div>
+        </div>
+        <div class="detail-tab-panel" id="panelXiaokashu">
+          <div class="xks-sop-loading" id="xiaokashuLoading">点击「小卡叔 SOP」标签加载...</div>
+          <div id="xiaokashuBody"></div>
         </div>
         <div class="detail-tab-panel" id="panelNote">
           <div style="padding:16px">

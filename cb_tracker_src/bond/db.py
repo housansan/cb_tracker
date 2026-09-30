@@ -14,6 +14,7 @@ import os
 import re
 import sqlite3
 import logging
+import json
 from typing import Optional
 
 logger = logging.getLogger(__name__)
@@ -230,6 +231,7 @@ def init_user_db(db_dir: str) -> None:
 
     _user_conn.executescript(_DDL_USER_BOND)
     _user_conn.executescript(_DDL_ALERT)
+    _user_conn.executescript(_DDL_XIAOKASHU_REVIEW)
     _user_conn.commit()
 
     logger.info(f"[db] 用户数据库已初始化：{db_path}")
@@ -1145,6 +1147,28 @@ BEGIN
 END;
 """
 
+# ── 小卡叔 SOP 核查记录 ──────────────────────────────────────────────────────
+
+_DDL_XIAOKASHU_REVIEW = """
+CREATE TABLE IF NOT EXISTS t_xiaokashu_review (
+    id              INTEGER      NOT NULL PRIMARY KEY AUTOINCREMENT,
+    bond_code       VARCHAR(6)   NOT NULL,
+    version         VARCHAR(20)  NOT NULL,
+    content_json    TEXT         NOT NULL,
+    summary_status  VARCHAR(30)  NOT NULL,
+    created_at      TIMESTAMP    NOT NULL DEFAULT (datetime('now', 'localtime')),
+    updated_at      TIMESTAMP    NOT NULL DEFAULT (datetime('now', 'localtime')),
+    UNIQUE (bond_code, version)
+);
+DROP TRIGGER IF EXISTS trg_xiaokashu_review_updated_at;
+CREATE TRIGGER trg_xiaokashu_review_updated_at
+AFTER UPDATE ON t_xiaokashu_review
+FOR EACH ROW
+BEGIN
+    UPDATE t_xiaokashu_review SET updated_at = datetime('now', 'localtime') WHERE id = OLD.id;
+END;
+"""
+
 # ── t_user_bond CRUD（持仓）────────────────────────────────────────────────────
 
 def upsert_position(bond_code: int, bond_name: str, cost_price: float, quantity: int) -> None:
@@ -1256,6 +1280,82 @@ def query_note(bond_code: int):
         (bond_code,)
     ).fetchone()
     return dict(row) if row else None
+
+
+# ── 小卡叔 SOP CRUD ──────────────────────────────────────────────────────────
+
+def upsert_xiaokashu_review(
+    bond_code: str,
+    version: str,
+    items: dict,
+    summary_status: str,
+    bottom_analysis: Optional[dict] = None,
+) -> None:
+    conn = get_user_conn()
+    existing_row = conn.execute(
+        "SELECT content_json FROM t_xiaokashu_review WHERE bond_code = ? AND version = ?",
+        (str(bond_code).zfill(6), version),
+    ).fetchone()
+    existing_payload = {}
+    if existing_row:
+        try:
+            existing_payload = json.loads(existing_row["content_json"] or "{}")
+        except (TypeError, ValueError):
+            existing_payload = {}
+    if "items" not in existing_payload:
+        existing_payload = {"items": existing_payload}
+    payload = {
+        "items": items,
+        "bottom_analysis": (
+            bottom_analysis if bottom_analysis is not None
+            else existing_payload.get("bottom_analysis", {})
+        ),
+    }
+    conn.execute("""
+        INSERT INTO t_xiaokashu_review
+            (bond_code, version, content_json, summary_status, updated_at)
+        VALUES (?, ?, ?, ?, datetime('now', 'localtime'))
+        ON CONFLICT(bond_code, version) DO UPDATE SET
+            content_json = excluded.content_json,
+            summary_status = excluded.summary_status,
+            updated_at = datetime('now', 'localtime')
+    """, (
+        str(bond_code).zfill(6),
+        version,
+        json.dumps(payload, ensure_ascii=False, allow_nan=False),
+        summary_status,
+    ))
+    conn.commit()
+
+
+def query_xiaokashu_review(bond_code: str, version: str):
+    conn = get_user_conn()
+    row = conn.execute("""
+        SELECT bond_code, version, content_json, summary_status, created_at, updated_at
+        FROM t_xiaokashu_review
+        WHERE bond_code = ? AND version = ?
+    """, (str(bond_code).zfill(6), version)).fetchone()
+    if row is None:
+        return None
+    result = dict(row)
+    payload = json.loads(result.pop("content_json") or "{}")
+    if isinstance(payload, dict) and "items" in payload:
+        result["items"] = payload.get("items") or {}
+        result["bottom_analysis"] = payload.get("bottom_analysis") or {}
+    else:
+        # Compatibility with the original SOP format where content_json was items directly.
+        result["items"] = payload if isinstance(payload, dict) else {}
+        result["bottom_analysis"] = {}
+    return result
+
+
+def delete_xiaokashu_review(bond_code: str, version: str) -> None:
+    conn = get_user_conn()
+    conn.execute(
+        "DELETE FROM t_xiaokashu_review WHERE bond_code = ? AND version = ?",
+        (str(bond_code).zfill(6), version),
+    )
+    conn.commit()
 
 
 def update_bond_region(bond_code: int, region: str) -> None:

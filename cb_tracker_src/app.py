@@ -2,12 +2,25 @@ from __future__ import annotations
 
 from flask import Flask, render_template, request, jsonify
 from bond import get_convertible_bond_history, get_all_convertible_bonds, get_bond_info, fetch_bond_detail_only, get_bond_adj_logs, get_all_lof_funds, execute_strategy, update_market_data
-from bond.db import update_bond_region, query_positions, upsert_position, delete_position, query_alerts, add_alert, delete_alert, query_note, upsert_note, delete_note
+from bond.db import (
+    update_bond_region, query_positions, upsert_position, delete_position,
+    query_alerts, add_alert, delete_alert, query_note, upsert_note, delete_note,
+    query_xiaokashu_review, upsert_xiaokashu_review, delete_xiaokashu_review,
+)
 from bond.cache import read_local_cache
 from bond.fetch import fetch_all_cb_remaining
 from bond.history import build_cashflows_from_coupon_info
 from bond.calc import calc_ytm
 from bond.db import _parse_redeem_price
+from bond.xiaokashu_screener import enrich_xiaokashu_screens
+from bond.xiaokashu_review import (
+    REVIEW_VERSION,
+    build_auto_fill,
+    calculate_bottom_analysis,
+    checklist_definition,
+    summarize_review,
+    validate_review_items,
+)
 from config import LOG_CONFIG, EXPORT_CONFIG, DB_CONFIG, USER_DB_CONFIG, BOND_CONFIG, NETWORK_CONFIG
 from datetime import datetime, timedelta
 from logging.handlers import TimedRotatingFileHandler
@@ -895,6 +908,11 @@ def api_bond_list():
                     # 从 t_bond_daily / t_stock_daily 获取最新高频变动数据
                     daily_snapshot = query_latest_daily_snapshot()
                     stock_snapshot = query_latest_stock_snapshot()
+                    try:
+                        remaining_scale_map = fetch_all_cb_remaining()
+                    except Exception as _remaining_error:
+                        logger.warning("[/api/bond_list] 获取全市场剩余规模失败 err=%s", _remaining_error)
+                        remaining_scale_map = {}
                     # 加载持仓数据
                     try:
                         positions_map = {str(p["bond_code"]): p for p in query_positions()}
@@ -945,6 +963,14 @@ def api_bond_list():
                         double_low = None
                         if bond_price is not None and premium_rate is not None:
                             double_low = round(float(bond_price) + float(premium_rate), 2)
+                        # 剩余规模优先使用最新日度快照；基础表中的历史记录可能为空。
+                        remaining_scale = remaining_scale_map.get(code)
+                        if remaining_scale is None:
+                            remaining_scale_raw = daily.get("issue_size")
+                            if remaining_scale_raw is None:
+                                remaining_scale_raw = r.get("issue_size")
+                            if remaining_scale_raw is not None:
+                                remaining_scale = round(remaining_scale_raw / 100, 2)
                         # 距离强赎线（%）= 转股价值 / 130 * 100
                         redeem_progress = None
                         if convert_value is not None and convert_value > 0:
@@ -994,7 +1020,7 @@ def api_bond_list():
                             "到期收益率": ytm,
                             "下修博弈":   xiuzheng,
                             "信用评级":   decode_credit_rating(r["credit_rating"]),
-                            "剩余规模":   round(r["issue_size"] / 100, 2) if r["issue_size"] else None,
+                            "剩余规模":   remaining_scale,
                             "发行规模":   round(r["issue_size_original"] / 100, 2) if r.get("issue_size_original") else None,
                             "上市日期":   _ts_to_date(r.get("listing_date")),
                             "退市日期":   _ts_to_date(r.get("delist_date")),
@@ -1015,6 +1041,7 @@ def api_bond_list():
                     if missing_detail_codes:
                         _fill_bond_details_async(missing_detail_codes)
 
+                    records = enrich_xiaokashu_screens(records, as_of=now)
                     _bond_list_cache["data"] = records
                     _bond_list_cache["expire_at"] = now + timedelta(seconds=_BOND_LIST_CACHE_TTL)
                     logger.info("[/api/bond_list] DB 缓存命中 age=%.0fs，返回 %d 只可转债（%d 只待后台补全）",
@@ -1116,6 +1143,8 @@ def api_bond_list():
         row.setdefault("has_adj_logs", False)
         row.setdefault("付息日列表", [])
         row.setdefault("到期收益率", None)
+
+    records = enrich_xiaokashu_screens(records, as_of=now)
 
     # ── 批量写入 DB ───────────────────────────────────────────────────────────
     all_bond_codes = []
@@ -1791,6 +1820,138 @@ def api_note_delete():
     except Exception as e:
         logger.warning("[/api/note] 删除失败 bond_code=%s err=%s", bond_code, e)
         return jsonify({"success": False, "message": str(e)}), 500
+
+
+# ── 小卡叔 SOP 核查接口 ──────────────────────────────────────────────────────
+
+def _xiaokashu_auto_fill(bond_code: str) -> dict:
+    """Build conservative auto-fill values from data already cached by the app."""
+    try:
+        db_row = query_bond(int(bond_code))
+        if not db_row:
+            return {}
+        info = db_row_to_bond_info(db_row)
+        # SOP 只复用当前进程已有行情缓存，不因打开核查页额外发起批量网络请求。
+        prices = (_price_cache.get("data") or {}).get(str(bond_code).zfill(6), {})
+        info["债现价"] = prices.get("债现价")
+        info["正股价"] = prices.get("正股价")
+        info["转股溢价率"] = prices.get("转股溢价率")
+        coupon_info = info.get("付息信息") or {}
+        info["到期收益率"] = _calc_pretax_ytm(
+            info.get("债现价"),
+            coupon_info.get("付息日列表") or [],
+            coupon_info.get("票息率列表") or [],
+            coupon_info.get("赎回条款") or "",
+            coupon_info.get("利率说明") or "",
+        )
+        return build_auto_fill(info, as_of=datetime.now())
+    except Exception as exc:
+        logger.warning("[xiaokashu_review] 自动带入失败 bond_code=%s err=%s", bond_code, exc)
+        return {}
+
+
+@app.route("/api/xiaokashu_review", methods=["GET"])
+def api_xiaokashu_review_get():
+    bond_code = request.args.get("bond_code", "").strip()
+    if not (len(bond_code) == 6 and bond_code.isdigit()):
+        return jsonify({"success": False, "message": "请传入六位可转债代码"}), 400
+    try:
+        saved = query_xiaokashu_review(bond_code, REVIEW_VERSION)
+        items = saved["items"] if saved else {}
+        return jsonify({
+            "success": True,
+            "definition": checklist_definition(),
+            "review": saved,
+            "auto_fill": _xiaokashu_auto_fill(bond_code),
+            "summary": summarize_review(items),
+            "bottom_analysis": (saved or {}).get("bottom_analysis", {}),
+        })
+    except Exception as exc:
+        logger.warning("[/api/xiaokashu_review] 查询失败 bond_code=%s err=%s", bond_code, exc)
+        return jsonify({"success": False, "message": str(exc)}), 500
+
+
+@app.route("/api/xiaokashu_review", methods=["POST"])
+def api_xiaokashu_review_post():
+    data = request.get_json() or {}
+    bond_code = str(data.get("bond_code") or "").strip()
+    version = str(data.get("version") or REVIEW_VERSION).strip()
+    if not (len(bond_code) == 6 and bond_code.isdigit()):
+        return jsonify({"success": False, "message": "请传入六位可转债代码"}), 400
+    if version != REVIEW_VERSION:
+        return jsonify({"success": False, "message": f"不支持的 SOP 版本：{version}"}), 400
+    try:
+        items = validate_review_items(data.get("items"))
+        summary = summarize_review(items)
+        upsert_xiaokashu_review(bond_code, version, items, summary["status"])
+        saved = query_xiaokashu_review(bond_code, version)
+        return jsonify({"success": True, "review": saved, "summary": summary})
+    except ValueError as exc:
+        return jsonify({"success": False, "message": str(exc)}), 400
+    except Exception as exc:
+        logger.warning("[/api/xiaokashu_review] 保存失败 bond_code=%s err=%s", bond_code, exc)
+        return jsonify({"success": False, "message": str(exc)}), 500
+
+
+@app.route("/api/xiaokashu_review/bottom", methods=["POST"])
+def api_xiaokashu_bottom_post():
+    data = request.get_json() or {}
+    bond_code = str(data.get("bond_code") or "").strip()
+    version = str(data.get("version") or REVIEW_VERSION).strip()
+    if not (len(bond_code) == 6 and bond_code.isdigit()):
+        return jsonify({"success": False, "message": "请传入六位可转债代码"}), 400
+    if version != REVIEW_VERSION:
+        return jsonify({"success": False, "message": f"不支持的 SOP 版本：{version}"}), 400
+    try:
+        analysis = calculate_bottom_analysis(data.get("bottom_analysis"))
+        saved = query_xiaokashu_review(bond_code, version)
+        items = (saved or {}).get("items", {})
+        summary = summarize_review(items)
+        upsert_xiaokashu_review(
+            bond_code, version, items, summary["status"], bottom_analysis=analysis
+        )
+        updated = query_xiaokashu_review(bond_code, version)
+        return jsonify({
+            "success": True,
+            "bottom_analysis": updated.get("bottom_analysis", analysis),
+            "summary": summary,
+        })
+    except ValueError as exc:
+        return jsonify({"success": False, "message": str(exc)}), 400
+    except Exception as exc:
+        logger.warning("[/api/xiaokashu_review/bottom] 保存失败 bond_code=%s err=%s", bond_code, exc)
+        return jsonify({"success": False, "message": str(exc)}), 500
+
+
+@app.route("/api/xiaokashu_review/bottom", methods=["DELETE"])
+def api_xiaokashu_bottom_delete():
+    bond_code = request.args.get("bond_code", "").strip()
+    if not (len(bond_code) == 6 and bond_code.isdigit()):
+        return jsonify({"success": False, "message": "请传入六位可转债代码"}), 400
+    try:
+        saved = query_xiaokashu_review(bond_code, REVIEW_VERSION)
+        if saved:
+            summary = summarize_review(saved.get("items", {}))
+            upsert_xiaokashu_review(
+                bond_code, REVIEW_VERSION, saved.get("items", {}), summary["status"], bottom_analysis={}
+            )
+        return jsonify({"success": True})
+    except Exception as exc:
+        logger.warning("[/api/xiaokashu_review/bottom] 重置失败 bond_code=%s err=%s", bond_code, exc)
+        return jsonify({"success": False, "message": str(exc)}), 500
+
+
+@app.route("/api/xiaokashu_review", methods=["DELETE"])
+def api_xiaokashu_review_delete():
+    bond_code = request.args.get("bond_code", "").strip()
+    if not (len(bond_code) == 6 and bond_code.isdigit()):
+        return jsonify({"success": False, "message": "请传入六位可转债代码"}), 400
+    try:
+        delete_xiaokashu_review(bond_code, REVIEW_VERSION)
+        return jsonify({"success": True, "summary": summarize_review({})})
+    except Exception as exc:
+        logger.warning("[/api/xiaokashu_review] 重置失败 bond_code=%s err=%s", bond_code, exc)
+        return jsonify({"success": False, "message": str(exc)}), 500
 
 
 if __name__ == "__main__":

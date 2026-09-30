@@ -74,6 +74,7 @@ async function queryData() {
     }
 
     allData      = json.data.reverse(); // 时间正序
+    if (typeof refreshBottomMarketObservation === 'function') refreshBottomMarketObservation();
     currentPage  = 1;
     renderStats(bondCode, allData);
     renderDualChart(allData);

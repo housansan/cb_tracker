@@ -12,6 +12,7 @@ async function loadBondInfo(bondCode) {
       return;
     }
     renderBondInfo(json.data);
+    loadBottomAnalysis(bondCode);
     // 显示 Tab 区，重置加载状态
     document.getElementById('detailTabsSection').style.display = '';
     // 保存正股代码到 data attribute 供 Tab 切换时使用
@@ -22,6 +23,8 @@ async function loadBondInfo(bondCode) {
     _stockLoaded = false;
     _newsLoaded = false;
     _noteLoaded = false;
+    _xiaokashuLoaded = false;
+    _bottomAnalysisLoaded = false;
     // 若当前有激活的 tab，重新加载对应数据
     if (_activeTab === 'coupon') loadCouponInfo(bondCode);
     else if (_activeTab === 'adj') loadAdjLogs(bondCode);
@@ -33,6 +36,7 @@ async function loadBondInfo(bondCode) {
       const sc = json.data["正股代码"] || "";
       if (sc) loadStockNews(sc);
     }
+    else if (_activeTab === 'xiaokashu') loadXiaokashuReview(bondCode);
     else if (_activeTab === 'note') loadNote(bondCode);
     const now = new Date();
     document.getElementById("infoUpdateTime").textContent =
@@ -122,7 +126,8 @@ function renderBondInfo(d) {
     </div>`;
 
   document.getElementById("infoContent").innerHTML =
-    headerHtml + kpiHtml + detailHtml + renderTargetPriceCalc(d);
+    headerHtml + kpiHtml + detailHtml + renderTargetPriceCalc(d) + '<div id="bottomAnalysisMount"></div>';
+  renderBottomAnalysisCalc(d, {});
 }
 
 // ── 详情 Tab 切换 ─────────────────────────────────────────
@@ -136,6 +141,14 @@ let _newsLoaded = false;  // 公告/热点是否已加载
 let _newsStockCode = "";    // 已加载新闻的正股代码
 let _noteLoaded = false;  // 笔记是否已加载
 let _noteBondCode = "";     // 已加载笔记的债券代码
+let _xiaokashuLoaded = false;
+let _xiaokashuBondCode = "";
+let _xiaokashuDefinition = null;
+let _xiaokashuItems = {};
+let _bottomAnalysisLoaded = false;
+let _bottomBondCode = "";
+let _bottomBondInfo = null;
+let _bottomSavedAnalysis = {};
 let _activeTab = "";     // 当前激活的 tab
 
 function switchDetailTab(tab) {
@@ -143,11 +156,13 @@ function switchDetailTab(tab) {
   document.getElementById('tabBtnAdj').classList.toggle('active', tab === 'adj');
   document.getElementById('tabBtnStock').classList.toggle('active', tab === 'stock');
   document.getElementById('tabBtnNews').classList.toggle('active', tab === 'news');
+  document.getElementById('tabBtnXiaokashu').classList.toggle('active', tab === 'xiaokashu');
   document.getElementById('tabBtnNote').classList.toggle('active', tab === 'note');
   document.getElementById('panelCoupon').classList.toggle('active', tab === 'coupon');
   document.getElementById('panelAdj').classList.toggle('active', tab === 'adj');
   document.getElementById('panelStock').classList.toggle('active', tab === 'stock');
   document.getElementById('panelNews').classList.toggle('active', tab === 'news');
+  document.getElementById('panelXiaokashu').classList.toggle('active', tab === 'xiaokashu');
   document.getElementById('panelNote').classList.toggle('active', tab === 'note');
   _activeTab = tab;
   const bondCode = document.getElementById('bond_code').value.trim();
@@ -170,8 +185,238 @@ function switchDetailTab(tab) {
       loadStockNews(sc);
     }
   }
+  if (tab === 'xiaokashu' && (!_xiaokashuLoaded || _xiaokashuBondCode !== bondCode)) {
+    loadXiaokashuReview(bondCode);
+  }
   if (tab === 'note' && (!_noteLoaded || _noteBondCode !== bondCode)) {
     loadNote(bondCode);
+  }
+}
+
+// ── 小卡叔核查 SOP ────────────────────────────────────────────────
+
+function _xksEscape(value) {
+  return String(value ?? '')
+    .replaceAll('&', '&amp;')
+    .replaceAll('<', '&lt;')
+    .replaceAll('>', '&gt;')
+    .replaceAll('"', '&quot;')
+    .replaceAll("'", '&#39;');
+}
+
+function _xksSelectOptions(options, selected) {
+  return Object.entries(options).map(([value, label]) =>
+    `<option value="${_xksEscape(value)}"${value === selected ? ' selected' : ''}>${_xksEscape(label)}</option>`
+  ).join('');
+}
+
+async function loadXiaokashuReview(bondCode) {
+  if (!bondCode) return;
+  _xiaokashuBondCode = bondCode;
+  _xiaokashuLoaded = false;
+  const loading = document.getElementById('xiaokashuLoading');
+  const body = document.getElementById('xiaokashuBody');
+  loading.style.display = 'block';
+  loading.textContent = '正在加载小卡叔核查 SOP...';
+  body.innerHTML = '';
+  try {
+    const res = await fetch(`/api/xiaokashu_review?bond_code=${encodeURIComponent(bondCode)}`);
+    const json = await res.json();
+    if (!json.success) {
+      loading.textContent = `⚠ ${json.message || '加载失败'}`;
+      return;
+    }
+    _xiaokashuDefinition = json.definition;
+    _xiaokashuItems = { ...(json.auto_fill || {}), ...((json.review && json.review.items) || {}) };
+    loading.style.display = 'none';
+    renderXiaokashuReview(json.review);
+    _xiaokashuLoaded = true;
+  } catch (e) {
+    loading.textContent = `⚠ 加载失败：${e.message}`;
+  }
+}
+
+function renderXiaokashuReview(review) {
+  const def = _xiaokashuDefinition;
+  if (!def) return;
+  const sectionHtml = def.sections.map((section, sectionIndex) => {
+    const items = section.items.map(item => {
+      const value = _xiaokashuItems[item.id] || {
+        value: '', as_of: '', source: '', status: 'missing', assessment: 'unknown', note: '', reason: ''
+      };
+      const inputType = item.type === 'date' ? 'date' : (item.type === 'number' ? 'number' : 'text');
+      const hardBadge = item.hard_gate ? '<span class="xks-hard-badge">硬伤项</span>' : '';
+      const autoBadge = value.status === 'provided' && String(value.source || '').includes('自动带入')
+        ? '<span class="xks-auto-badge">系统带入·待核验</span>' : '';
+      return `
+        <div class="xks-item${item.hard_gate ? ' hard-gate' : ''}" data-xks-item="${_xksEscape(item.id)}">
+          <div class="xks-item-heading">
+            <div><strong>${_xksEscape(item.label)}</strong>${item.required ? '<span class="xks-required">必查</span>' : ''}${hardBadge}${autoBadge}</div>
+            <span class="xks-item-help">${_xksEscape(item.help || '')}</span>
+          </div>
+          <div class="xks-item-grid">
+            <label>资料状态
+              <select class="xks-status" onchange="onXiaokashuItemChange()">${_xksSelectOptions(def.statuses, value.status || 'missing')}</select>
+            </label>
+            <label>风险判断
+              <select class="xks-assessment" onchange="onXiaokashuItemChange()">${_xksSelectOptions(def.assessments, value.assessment || 'unknown')}</select>
+            </label>
+            <label class="xks-value-field">核查值
+              <input class="xks-value" type="${inputType}" step="any" value="${_xksEscape(value.value)}" oninput="onXiaokashuItemChange()" />
+            </label>
+            <label>数据时间/报告期
+              <input class="xks-as-of" type="text" value="${_xksEscape(value.as_of)}" placeholder="日期、精确行情时间或报告期" oninput="onXiaokashuItemChange()" />
+            </label>
+            <label class="xks-source-field">来源
+              <input class="xks-source" type="text" value="${_xksEscape(value.source)}" placeholder="公告、财报、行情或材料位置" oninput="onXiaokashuItemChange()" />
+            </label>
+            <label class="xks-note-field">备注
+              <textarea class="xks-note" rows="2" placeholder="计算口径、证据摘录或待办" oninput="onXiaokashuItemChange()">${_xksEscape(value.note)}</textarea>
+            </label>
+            <label class="xks-reason-field">状态理由
+              <input class="xks-reason" type="text" value="${_xksEscape(value.reason)}" placeholder="尚未公告/不适用时必填" oninput="onXiaokashuItemChange()" />
+            </label>
+          </div>
+        </div>`;
+    }).join('');
+    return `
+      <details class="xks-section" ${sectionIndex < 2 ? 'open' : ''}>
+        <summary><span>${_xksEscape(section.title)}</span><span class="xks-section-progress" data-xks-section-progress="${_xksEscape(section.id)}"></span></summary>
+        <div class="xks-section-description">${_xksEscape(section.description || '')}</div>
+        <div class="xks-section-items">${items}</div>
+      </details>`;
+  }).join('');
+
+  const updatedAt = review && review.updated_at ? `上次保存：${_xksEscape(review.updated_at)}` : '尚未保存人工核查记录';
+  document.getElementById('xiaokashuBody').innerHTML = `
+    <div class="xks-sop">
+      <div class="xks-summary-card">
+        <div>
+          <div class="xks-summary-title">小卡叔核查 SOP <span class="xks-version">${_xksEscape(def.version)}</span></div>
+          <div class="xks-disclaimer">系统数据只作待核验线索；完成清单不代表可以买入、信用安全或收益有保证。</div>
+        </div>
+        <div class="xks-summary-side">
+          <span id="xksSummaryBadge" class="xks-summary-badge incomplete">未完成</span>
+          <span id="xksProgressText"></span>
+          <span class="xks-updated-at">${updatedAt}</span>
+        </div>
+      </div>
+      ${sectionHtml}
+      <div class="xks-actions">
+        <button class="quick-filter-btn reset-btn" onclick="resetXiaokashuReview()">重置核查</button>
+        <button class="quick-filter-btn xks-save-btn" onclick="saveXiaokashuReview()">保存核查</button>
+      </div>
+    </div>`;
+  onXiaokashuItemChange();
+}
+
+function collectXiaokashuItems() {
+  const items = {};
+  document.querySelectorAll('[data-xks-item]').forEach(el => {
+    const id = el.dataset.xksItem;
+    const type = (_xiaokashuDefinition.sections.flatMap(s => s.items).find(i => i.id === id) || {}).type;
+    let value = el.querySelector('.xks-value').value;
+    if (type === 'number' && value !== '') value = Number(value);
+    items[id] = {
+      value,
+      status: el.querySelector('.xks-status').value,
+      assessment: el.querySelector('.xks-assessment').value,
+      as_of: el.querySelector('.xks-as-of').value,
+      source: el.querySelector('.xks-source').value.trim(),
+      note: el.querySelector('.xks-note').value.trim(),
+      reason: el.querySelector('.xks-reason').value.trim(),
+    };
+  });
+  return items;
+}
+
+function calculateXiaokashuSummary(items) {
+  const allItems = _xiaokashuDefinition.sections.flatMap(section =>
+    section.items.map(item => ({ ...item, sectionId: section.id }))
+  );
+  const required = allItems.filter(item => item.required);
+  const completedStatuses = new Set(['provided', 'verified', 'not_announced', 'not_applicable']);
+  const resolvedStatuses = new Set(['verified', 'not_announced', 'not_applicable']);
+  const hardRisks = allItems.filter(item => item.hard_gate && items[item.id]?.status === 'verified' && items[item.id]?.assessment === 'hard_risk');
+  const incomplete = required.filter(item => !completedStatuses.has(items[item.id]?.status));
+  const pending = required.filter(item => items[item.id]?.status === 'provided');
+  const warnings = allItems.filter(item => ['soft_risk', 'hard_risk'].includes(items[item.id]?.assessment));
+  let status = 'complete';
+  let label = '已完成核查';
+  if (hardRisks.length) { status = 'hard_risk'; label = '发现硬伤'; }
+  else if (incomplete.length) { status = 'incomplete'; label = '未完成'; }
+  else if (pending.length || warnings.length) { status = 'manual_review'; label = '待人工判断'; }
+  return {
+    status, label,
+    completed: required.filter(item => completedStatuses.has(items[item.id]?.status)).length,
+    verified: required.filter(item => resolvedStatuses.has(items[item.id]?.status)).length,
+    total: required.length,
+    sections: _xiaokashuDefinition.sections.map(section => {
+      const sectionRequired = section.items.filter(item => item.required);
+      return {
+        id: section.id,
+        completed: sectionRequired.filter(item => completedStatuses.has(items[item.id]?.status)).length,
+        total: sectionRequired.length,
+      };
+    }),
+  };
+}
+
+function onXiaokashuItemChange() {
+  if (!_xiaokashuDefinition || !document.getElementById('xksSummaryBadge')) return;
+  _xiaokashuItems = collectXiaokashuItems();
+  const summary = calculateXiaokashuSummary(_xiaokashuItems);
+  const badge = document.getElementById('xksSummaryBadge');
+  badge.textContent = summary.label;
+  badge.className = `xks-summary-badge ${summary.status}`;
+  document.getElementById('xksProgressText').textContent = `必查 ${summary.completed}/${summary.total}，已核验 ${summary.verified}`;
+  summary.sections.forEach(section => {
+    const el = document.querySelector(`[data-xks-section-progress="${section.id}"]`);
+    if (el) el.textContent = `${section.completed}/${section.total}`;
+  });
+  document.querySelectorAll('[data-xks-item]').forEach(el => {
+    const status = el.querySelector('.xks-status').value;
+    el.classList.toggle('is-hard-risk', el.querySelector('.xks-assessment').value === 'hard_risk');
+    el.querySelector('.xks-reason-field').classList.toggle('is-required', ['not_announced', 'not_applicable'].includes(status));
+  });
+}
+
+async function saveXiaokashuReview() {
+  const bondCode = document.getElementById('bond_code').value.trim();
+  if (!bondCode || !_xiaokashuDefinition) return;
+  const items = collectXiaokashuItems();
+  try {
+    const res = await fetch('/api/xiaokashu_review', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ bond_code: bondCode, version: _xiaokashuDefinition.version, items }),
+    });
+    const json = await res.json();
+    if (!json.success) {
+      alert('保存失败：' + (json.message || '数据校验失败'));
+      return;
+    }
+    _xiaokashuItems = json.review.items || {};
+    renderXiaokashuReview(json.review);
+    alert('小卡叔核查记录已保存');
+  } catch (e) {
+    alert('保存失败：' + e.message);
+  }
+}
+
+async function resetXiaokashuReview() {
+  const bondCode = document.getElementById('bond_code').value.trim();
+  if (!bondCode || !confirm('确定重置这只转债的人工核查记录？系统可用数据会重新作为待核验线索带入。')) return;
+  try {
+    const res = await fetch(`/api/xiaokashu_review?bond_code=${encodeURIComponent(bondCode)}`, { method: 'DELETE' });
+    const json = await res.json();
+    if (!json.success) {
+      alert('重置失败：' + (json.message || ''));
+      return;
+    }
+    await loadXiaokashuReview(bondCode);
+  } catch (e) {
+    alert('重置失败：' + e.message);
   }
 }
 
@@ -799,6 +1044,256 @@ function renderTargetPriceCalc(d) {
     </div>
     <div class="target-calc-note">基于剩余现金流折现反推，仅供参考</div>
   </div>`;
+}
+
+// ── 三个底部计算 ──────────────────────────────────────────────
+const DEFAULT_BOTTOM_SCENARIOS = [
+  { label: '合理情景', yield_pct: 3.5 },
+  { label: '压力情景', yield_pct: 4.0 },
+];
+const DEFAULT_BOTTOM_YIELD_BASIS = '按剩余期限、信用、流动性和市场环境综合设定；历史参考：1年以内2%、1—3年3%、3—5年4%。';
+function _bottomIsoDate8(value) {
+  const text = String(value || '');
+  return /^\d{8}$/.test(text) ? `${text.slice(0, 4)}-${text.slice(4, 6)}-${text.slice(6, 8)}` : text;
+}
+
+function _bottomToday() {
+  return new Date().toISOString().slice(0, 10);
+}
+
+function _defaultBottomCashflows(d) {
+  const ci = d['付息信息'] || {};
+  const dates = ci['付息日列表'] || [];
+  const rates = ci['票息率列表'] || [];
+  const redeem = ci['赎回价'];
+  const today = _bottomToday();
+  return dates.map((rawDate, index) => {
+    const iso = _bottomIsoDate8(rawDate);
+    if (!iso || iso <= today) return null;
+    const last = index === dates.length - 1;
+    return {
+      date: iso,
+      amount: last ? redeem : (rates[index] != null ? 100 * Number(rates[index]) / 100 : ''),
+      kind: last ? 'redemption' : 'coupon',
+      includes_final_coupon: last,
+      tax: 0,
+      fee: 0,
+    };
+  }).filter(Boolean);
+}
+
+function _bottomMarketFromHistory() {
+  if (!Array.isArray(allData) || !allData.length) return {};
+  const rows = allData.filter(row => row['最低价'] != null || row['收盘价'] != null);
+  if (!rows.length) return {};
+  const lowRow = rows.reduce((best, row) => {
+    const value = Number(row['最低价'] ?? row['收盘价']);
+    return !best || value < best.value ? { row, value } : best;
+  }, null);
+  return {
+    window_start: _bottomIsoDate8(rows[0]['日期']),
+    window_end: _bottomIsoDate8(rows[rows.length - 1]['日期']),
+    low_price: lowRow ? lowRow.value : '',
+    low_date: lowRow ? _bottomIsoDate8(lowRow.row['日期']) : '',
+    source: '当前已查询历史行情',
+    note: '仅代表当前查询区间的实际最低成交价，不预测未来最低价。',
+  };
+}
+
+function _bottomScenarioRows(scenarios) {
+  const rows = scenarios && scenarios.length ? scenarios : [
+    ...DEFAULT_BOTTOM_SCENARIOS,
+  ];
+  return rows.map((scenario, index) => `
+    <tr>
+      <td><input class="bottom-scenario-label" data-index="${index}" value="${_xksEscape(scenario.label || '')}" placeholder="如合理情景" /></td>
+      <td><input class="bottom-scenario-yield" data-index="${index}" type="number" step="0.1" value="${_xksEscape(scenario.yield_pct ?? '')}" placeholder="必填" /></td>
+    </tr>`).join('');
+}
+
+function _bottomCashflowRows(cashflows) {
+  return (cashflows || []).map((flow, index) => `
+    <tr>
+      <td><input class="bottom-flow-date" type="date" value="${_xksEscape(flow.date || '')}" /></td>
+      <td><input class="bottom-flow-amount" type="number" step="0.0001" value="${_xksEscape(flow.amount ?? '')}" /></td>
+      <td><select class="bottom-flow-kind">
+        <option value="coupon"${flow.kind === 'coupon' ? ' selected' : ''}>票息</option>
+        <option value="redemption"${flow.kind === 'redemption' ? ' selected' : ''}>赎回</option>
+        <option value="other"${flow.kind === 'other' ? ' selected' : ''}>其他</option>
+      </select></td>
+      <td><input class="bottom-flow-final" type="checkbox"${flow.includes_final_coupon ? ' checked' : ''} /></td>
+      <td><input class="bottom-flow-tax" type="number" step="0.0001" value="${_xksEscape(flow.tax ?? 0)}" placeholder="默认0，可修改" /></td>
+      <td><input class="bottom-flow-fee" type="number" step="0.0001" value="${_xksEscape(flow.fee ?? 0)}" placeholder="默认0，可修改" /></td>
+      <td><button type="button" class="bottom-remove-flow" onclick="this.closest('tr').remove()">删除</button></td>
+    </tr>`).join('');
+}
+
+function renderBottomResult(calculation) {
+  if (!calculation) return '<div class="bottom-empty-result">填写至少两个收益率情景并保存后显示计算结果。</div>';
+  const rows = (calculation.rational_bottom_scenarios || []).map(item => `
+    <tr>
+      <td>${_xksEscape(item.label)}<br><small>目标 ${Number(item.target_yield_pct).toFixed(2)}%</small></td>
+      <td>${Number(item.pretax_rational_bottom_price).toFixed(2)}<br><small>${item.pretax_distance != null ? `距底 ${Number(item.pretax_distance).toFixed(2)}，回撤 ${Number(item.pretax_downside_pct).toFixed(2)}%` : '无当前价格'}</small></td>
+      <td>${item.after_tax_fee_rational_bottom_price != null ? `${Number(item.after_tax_fee_rational_bottom_price).toFixed(2)}<br><small>距底 ${Number(item.after_tax_fee_distance).toFixed(2)}，回撤 ${Number(item.after_tax_fee_downside_pct).toFixed(2)}%</small>` : '<span class="bottom-muted">税费资料不完整</span>'}</td>
+    </tr>`).join('');
+  const sentimental = calculation.sentimental || {};
+  const market = calculation.market || {};
+  return `<div class="bottom-result-block">
+    <table class="bottom-result-table"><thead><tr><th>理性情景</th><th>税前理性底部</th><th>税后费用后底部</th></tr></thead><tbody>${rows}</tbody></table>
+    <div class="bottom-observation-grid">
+      <div><strong>感性底部</strong><span>${sentimental.low != null && sentimental.high != null ? `${Number(sentimental.low).toFixed(2)}—${Number(sentimental.high).toFixed(2)} 元（${_xksEscape(sentimental.position || '待比较')}）` : '未形成可量化区间'}</span></div>
+    <div><strong>市场底部</strong><span>${market.low_price != null ? `${Number(market.low_price).toFixed(2)} 元（${_xksEscape(market.low_date || '-')}）` : _xksEscape(market.status || '尚未加载历史行情')}</span></div>
+    </div>
+    <div class="bottom-boundary">${_xksEscape(calculation.boundary || '底部计算不证明现金流一定兑现，也不构成买入建议。')}</div>
+  </div>`;
+}
+
+function renderBottomAnalysisCalc(d, saved) {
+  const mount = document.getElementById('bottomAnalysisMount');
+  if (!mount) return;
+  _bottomBondInfo = d;
+  const savedAnalysis = saved && Object.keys(saved).length ? saved : {};
+  _bottomSavedAnalysis = savedAnalysis;
+  const market = savedAnalysis.market && Object.keys(savedAnalysis.market).length
+    ? savedAnalysis.market : _bottomMarketFromHistory();
+  const cashflows = savedAnalysis.cash_flows || _defaultBottomCashflows(d);
+  const scenarios = savedAnalysis.target_yield_scenarios || DEFAULT_BOTTOM_SCENARIOS;
+  const sentimental = savedAnalysis.sentimental || {};
+  const calculation = savedAnalysis.calculation;
+  mount.innerHTML = `<div class="bottom-calc-section">
+    <div class="bottom-calc-header"><span class="bottom-calc-title">📐 三个底部</span><span>当前价 ${d['债现价'] != null ? Number(d['债现价']).toFixed(3) : '-'} 元</span></div>
+    <div class="bottom-calc-note">理性底部可量化；感性底部和市场底部只记录有依据的观察，不预测最低价。</div>
+    <div class="bottom-input-grid">
+      <label>结算日<input id="bottomSettlement" type="date" value="${_xksEscape(savedAnalysis.settlement_date || _bottomToday())}" /></label>
+      <label>买入费用<input id="bottomPurchaseFee" type="number" step="0.0001" value="${_xksEscape(savedAnalysis.purchase_fee ?? 0)}" placeholder="默认0，可修改" /></label>
+      <label class="bottom-basis-field">目标收益率依据<textarea id="bottomYieldBasis" rows="2" placeholder="同期限利率、信用、期限、流动性和市场环境依据">${_xksEscape(savedAnalysis.target_yield_basis || DEFAULT_BOTTOM_YIELD_BASIS)}</textarea></label>
+    </div>
+    <div class="bottom-subtitle">理性底部：至少两个目标收益率情景</div>
+    <div class="bottom-history-anchor">历史参照（只展示，不自动套用）：1年以内2%｜1—3年3%｜3—5年4%；个案可用3.5%合理、4%压力情景。</div>
+    <table class="bottom-scenario-table"><thead><tr><th>情景名称</th><th>目标收益率（%）</th></tr></thead><tbody id="bottomScenarioBody">${_bottomScenarioRows(scenarios)}</tbody></table>
+    <div class="bottom-subtitle">逐笔现金流（已根据付息信息自动填入；税额和费用默认0，可人工修正）</div>
+    <div class="bottom-flow-wrap"><table class="bottom-flow-table"><thead><tr><th>日期</th><th>金额</th><th>类型</th><th>含末期利息</th><th>税额</th><th>费用</th><th></th></tr></thead><tbody id="bottomCashflowBody">${_bottomCashflowRows(cashflows)}</tbody></table></div>
+    <button type="button" class="bottom-add-flow" onclick="addBottomCashflowRow()">＋ 添加现金流</button>
+    <div class="bottom-subtitle">感性底部：人工记录经验区间</div>
+    <div class="bottom-input-grid bottom-sentimental-grid">
+      <label>区间下限<input id="bottomSentimentalLow" type="number" step="0.01" value="${_xksEscape(sentimental.low ?? '')}" /></label>
+      <label>区间上限<input id="bottomSentimentalHigh" type="number" step="0.01" value="${_xksEscape(sentimental.high ?? '')}" /></label>
+      <label class="bottom-basis-field">依据<textarea id="bottomSentimentalBasis" rows="2" placeholder="历史成交密集区、弹性、题材、同类表现">${_xksEscape(sentimental.basis || '')}</textarea></label>
+      <label class="bottom-basis-field">失效条件<textarea id="bottomSentimentalInvalidation" rows="2">${_xksEscape(sentimental.invalidation || '')}</textarea></label>
+    </div>
+    <div class="bottom-subtitle">市场底部：当前查询区间的实际成交观察</div>
+    <div class="bottom-market-observation"><span id="bottomMarketWindow">区间：${_xksEscape(market.window_start || '-')} 至 ${_xksEscape(market.window_end || '-')}</span><span id="bottomMarketLow">最低价：${market.low_price != null ? Number(market.low_price).toFixed(2) + ' 元（' + _xksEscape(market.low_date || '-') + '）' : '尚未加载历史行情'}</span><span id="bottomMarketNote">${_xksEscape(market.note || '请先查询历史行情')}</span></div>
+    <div class="bottom-result-title">计算结果</div>
+    <div id="bottomResultBody">${renderBottomResult(calculation)}</div>
+    <div class="bottom-actions"><button type="button" class="quick-filter-btn reset-btn" onclick="resetBottomAnalysis()">重置底部</button><button type="button" class="quick-filter-btn bottom-save-btn" onclick="saveBottomAnalysis()">保存并计算</button></div>
+  </div>`;
+}
+
+function addBottomCashflowRow() {
+  const body = document.getElementById('bottomCashflowBody');
+  if (!body) return;
+  const holder = document.createElement('tbody');
+  holder.innerHTML = _bottomCashflowRows([{ date: '', amount: '', kind: 'coupon', includes_final_coupon: false, tax: 0, fee: 0 }]);
+  body.appendChild(holder.firstElementChild);
+}
+
+function _collectBottomAnalysis() {
+  const scenarios = Array.from(document.querySelectorAll('.bottom-scenario-label')).map((label, index) => ({
+    label: label.value.trim(),
+    yield_pct: document.querySelectorAll('.bottom-scenario-yield')[index].value === '' ? null : Number(document.querySelectorAll('.bottom-scenario-yield')[index].value),
+  }));
+  const cashFlows = Array.from(document.querySelectorAll('#bottomCashflowBody tr')).map(row => {
+    const tax = row.querySelector('.bottom-flow-tax').value;
+    const fee = row.querySelector('.bottom-flow-fee').value;
+    const flow = {
+      date: row.querySelector('.bottom-flow-date').value,
+      amount: row.querySelector('.bottom-flow-amount').value === '' ? null : Number(row.querySelector('.bottom-flow-amount').value),
+      kind: row.querySelector('.bottom-flow-kind').value,
+      includes_final_coupon: row.querySelector('.bottom-flow-final').checked,
+    };
+    if (tax !== '') flow.tax = Number(tax);
+    if (fee !== '') flow.fee = Number(fee);
+    return flow;
+  });
+  const market = _bottomMarketFromHistory();
+  return {
+    settlement_date: document.getElementById('bottomSettlement').value,
+    bond_price: _bottomBondInfo && _bottomBondInfo['债现价'] != null ? Number(_bottomBondInfo['债现价']) : null,
+    purchase_fee: document.getElementById('bottomPurchaseFee').value === '' ? null : Number(document.getElementById('bottomPurchaseFee').value),
+    target_yield_basis: document.getElementById('bottomYieldBasis').value.trim(),
+    target_yield_scenarios: scenarios,
+    cash_flows: cashFlows,
+    sentimental: {
+      low: document.getElementById('bottomSentimentalLow').value === '' ? null : Number(document.getElementById('bottomSentimentalLow').value),
+      high: document.getElementById('bottomSentimentalHigh').value === '' ? null : Number(document.getElementById('bottomSentimentalHigh').value),
+      basis: document.getElementById('bottomSentimentalBasis').value.trim(),
+      invalidation: document.getElementById('bottomSentimentalInvalidation').value.trim(),
+    },
+    market,
+  };
+}
+
+function refreshBottomMarketObservation() {
+  const market = _bottomMarketFromHistory();
+  const windowEl = document.getElementById('bottomMarketWindow');
+  const lowEl = document.getElementById('bottomMarketLow');
+  const noteEl = document.getElementById('bottomMarketNote');
+  if (!windowEl || !lowEl || !noteEl) return;
+  windowEl.textContent = `区间：${market.window_start || '-'} 至 ${market.window_end || '-'}`;
+  lowEl.textContent = market.low_price != null
+    ? `最低价：${Number(market.low_price).toFixed(2)} 元（${market.low_date || '-'}）`
+    : '最低价：尚未加载历史行情';
+  noteEl.textContent = market.note || '请先查询历史行情';
+}
+
+async function loadBottomAnalysis(bondCode) {
+  _bottomBondCode = bondCode;
+  try {
+    const res = await fetch(`/api/xiaokashu_review?bond_code=${encodeURIComponent(bondCode)}`);
+    const json = await res.json();
+    if (json.success && _bottomBondCode === bondCode) {
+      renderBottomAnalysisCalc(_bottomBondInfo || {}, json.bottom_analysis || {});
+      _bottomAnalysisLoaded = true;
+    }
+  } catch (e) {
+    console.warn('[bottom-analysis] 加载失败', e);
+  }
+}
+
+async function saveBottomAnalysis() {
+  const bondCode = document.getElementById('bond_code').value.trim();
+  try {
+    const res = await fetch('/api/xiaokashu_review/bottom', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ bond_code: bondCode, version: 'v1', bottom_analysis: _collectBottomAnalysis() }),
+    });
+    const json = await res.json();
+    if (!json.success) {
+      alert('底部计算失败：' + (json.message || '资料校验失败'));
+      return;
+    }
+    renderBottomAnalysisCalc(_bottomBondInfo, json.bottom_analysis || {});
+    alert('三个底部数据已保存并计算');
+  } catch (e) {
+    alert('底部计算失败：' + e.message);
+  }
+}
+
+async function resetBottomAnalysis() {
+  const bondCode = document.getElementById('bond_code').value.trim();
+  if (!confirm('确定清除这只转债的三个底部记录？不会清除小卡叔 SOP 核查项。')) return;
+  try {
+    const res = await fetch(`/api/xiaokashu_review/bottom?bond_code=${encodeURIComponent(bondCode)}`, { method: 'DELETE' });
+    const json = await res.json();
+    if (!json.success) {
+      alert('重置失败：' + (json.message || ''));
+      return;
+    }
+    renderBottomAnalysisCalc(_bottomBondInfo, {});
+  } catch (e) {
+    alert('重置失败：' + e.message);
+  }
 }
 
 // ── 笔记 ───────────────────────────────────────────────────────────
