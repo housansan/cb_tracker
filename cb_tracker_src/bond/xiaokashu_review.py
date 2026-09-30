@@ -6,14 +6,10 @@ from typing import Any, Mapping
 
 
 REVIEW_VERSION = "v1"
-DEFAULT_TARGET_YIELD_SCENARIOS = [
-    {"label": "合理情景", "yield_pct": 3.5},
-    {"label": "压力情景", "yield_pct": 4.0},
-]
-DEFAULT_TARGET_YIELD_BASIS = (
-    "按剩余期限、信用、流动性和市场环境综合设定；"
-    "历史参考：1年以内2%、1—3年3%、3—5年4%。"
-)
+BOTTOM_DYNAMIC_POLICY = "dynamic_market_curve"
+BOTTOM_CATEGORIES = {"treasury", "investment_grade_credit", "high_risk_credit"}
+DEFAULT_STRESS_SPREAD_BPS = 50
+DEFAULT_EXTREME_SPREAD_BPS = 100
 FIELD_STATUSES = {
     "provided",
     "verified",
@@ -374,11 +370,65 @@ def validate_bottom_analysis(raw: Any) -> dict[str, Any]:
         raise ValueError("bottom_analysis 必须是对象")
 
     settlement = _required_iso_date(raw.get("settlement_date"), "结算日")
-    basis = str(raw.get("target_yield_basis") or "").strip() or DEFAULT_TARGET_YIELD_BASIS
+    policy = str(raw.get("target_yield_policy") or "").strip() or None
+    dynamic_meta = None
+    if policy == BOTTOM_DYNAMIC_POLICY:
+        benchmark_raw = raw.get("rate_benchmark")
+        if not isinstance(benchmark_raw, Mapping):
+            raise ValueError("动态收益率缺少 rate_benchmark；不能回退到固定历史收益率")
+        status = str(benchmark_raw.get("status") or "provided").strip()
+        if status != "provided":
+            raise ValueError("动态收益率基准状态不可靠；不能计算理性底部")
+        category = str(benchmark_raw.get("category") or "").strip()
+        if category not in BOTTOM_CATEGORIES:
+            raise ValueError("rate_benchmark.category 必须是 treasury/investment_grade_credit/high_risk_credit")
+        if benchmark_raw.get("rate_pct") in (None, ""):
+            raise ValueError("动态收益率缺少 rate_benchmark.rate_pct；不能回退到固定历史收益率")
+        rate_pct = _finite_number(benchmark_raw.get("rate_pct"), "rate_benchmark.rate_pct")
+        if rate_pct <= -100:
+            raise ValueError("rate_benchmark.rate_pct 必须大于 -100%")
+        stress_spread = _finite_number(
+            raw.get("stress_spread_bps", DEFAULT_STRESS_SPREAD_BPS),
+            "压力利差（bp）", minimum=0,
+        )
+        extreme_spread = _finite_number(
+            raw.get("extreme_spread_bps", DEFAULT_EXTREME_SPREAD_BPS),
+            "极端利差（bp）", minimum=0,
+        )
+        if extreme_spread < stress_spread:
+            raise ValueError("极端利差不能小于压力利差")
+        dynamic_meta = {
+            key: benchmark_raw.get(key)
+            for key in (
+                "category", "curve_name", "rate_pct", "remaining_years", "as_of", "source",
+                "interpolation_method", "lower_tenor_years", "upper_tenor_years",
+                "classification_reason", "status",
+            )
+            if benchmark_raw.get(key) not in (None, "")
+        }
+        dynamic_meta["status"] = status
+        raw_scenarios = [
+            {"label": "基准", "yield_pct": rate_pct, "spread_bps": 0},
+            {"label": "压力", "yield_pct": rate_pct + stress_spread / 100, "spread_bps": stress_spread},
+            {"label": "极端", "yield_pct": rate_pct + extreme_spread / 100, "spread_bps": extreme_spread},
+        ]
+        basis = str(raw.get("target_yield_basis") or "").strip()
+        if not basis:
+            curve_name = dynamic_meta.get("curve_name") or category
+            as_of = dynamic_meta.get("as_of") or "未提供日期"
+            source = dynamic_meta.get("source") or "未提供来源"
+            basis = (
+                f"动态同期限市场曲线：{curve_name}，数据日期 {as_of}，来源 {source}；"
+                f"基准、压力和极端情景分别加 {stress_spread:g}bp / {extreme_spread:g}bp。"
+            )
+    elif policy:
+        raise ValueError("target_yield_policy 只能是 dynamic_market_curve")
+    else:
+        raw_scenarios = raw.get("target_yield_scenarios")
+        basis = str(raw.get("target_yield_basis") or "").strip()
+        if not basis:
+            raise ValueError("必须填写目标收益率依据；不能无依据套用历史收益率")
 
-    raw_scenarios = raw.get("target_yield_scenarios")
-    if raw_scenarios is None:
-        raw_scenarios = DEFAULT_TARGET_YIELD_SCENARIOS
     if not isinstance(raw_scenarios, list) or len(raw_scenarios) < 2:
         raise ValueError("至少需要两个目标收益率情景")
     scenarios = []
@@ -391,7 +441,10 @@ def validate_bottom_analysis(raw: Any) -> dict[str, Any]:
         yield_pct = _finite_number(scenario.get("yield_pct"), f"收益率情景 {index + 1}")
         if yield_pct <= -100:
             raise ValueError(f"收益率情景 {index + 1} 必须大于 -100%")
-        scenarios.append({"label": label, "yield_pct": yield_pct})
+        item = {"label": label, "yield_pct": yield_pct}
+        if "spread_bps" in scenario:
+            item["spread_bps"] = _finite_number(scenario["spread_bps"], f"收益率情景 {index + 1} 利差", minimum=0)
+        scenarios.append(item)
 
     raw_flows = raw.get("cash_flows")
     if not isinstance(raw_flows, list) or not raw_flows:
@@ -449,10 +502,15 @@ def validate_bottom_analysis(raw: Any) -> dict[str, Any]:
         "purchase_fee": 0,
         "target_yield_basis": basis,
         "target_yield_scenarios": scenarios,
+        "target_yield_policy": policy,
         "cash_flows": flows,
         "sentimental": {},
         "market": {},
     }
+    if dynamic_meta is not None:
+        normalized["rate_benchmark"] = dynamic_meta
+        normalized["stress_spread_bps"] = stress_spread
+        normalized["extreme_spread_bps"] = extreme_spread
     if raw.get("bond_price") is not None and raw.get("bond_price") != "":
         normalized["bond_price"] = _finite_number(raw.get("bond_price"), "当前价格", minimum=0)
     if raw.get("purchase_fee") not in (None, ""):
@@ -512,6 +570,9 @@ def calculate_bottom_analysis(raw: Any) -> dict[str, Any]:
             "target_yield_pct": scenario["yield_pct"],
             "pretax_rational_bottom_price": round(pretax, 4),
         }
+        if data.get("target_yield_policy") == BOTTOM_DYNAMIC_POLICY:
+            item["spread_bps"] = scenario.get("spread_bps", 0)
+            item["rate_benchmark"] = data.get("rate_benchmark", {})
         if current_price is not None and current_price > 0:
             item["pretax_distance"] = round(current_price - pretax, 4)
             item["pretax_downside_pct"] = round((pretax / current_price - 1) * 100, 4)
@@ -547,4 +608,7 @@ def calculate_bottom_analysis(raw: Any) -> dict[str, Any]:
         "bottom_model": "理性底部按目标到期收益率折现逐笔现金流；感性底部为经验区间；市场底部为实际成交观察。",
         "boundary": "底部计算不证明现金流一定兑现，也不构成买入建议。",
     }
+    if data.get("target_yield_policy") == BOTTOM_DYNAMIC_POLICY:
+        data["calculation"]["target_yield_policy"] = BOTTOM_DYNAMIC_POLICY
+        data["calculation"]["rate_benchmark"] = data.get("rate_benchmark", {})
     return data

@@ -85,19 +85,60 @@ class XiaokashuReviewTests(unittest.TestCase):
         self.assertEqual(0, result["cash_flows"][1]["fee"])
 
     def test_bottom_defaults_basis_and_rejects_duplicate_final_coupon_and_one_scenario(self):
-        defaulted = self._bottom_payload(target_yield_basis="", purchase_fee=None)
-        defaulted.pop("target_yield_scenarios")
-        result = calculate_bottom_analysis(defaulted)
-        self.assertEqual("合理情景", result["target_yield_scenarios"][0]["label"])
-        self.assertEqual(3.5, result["target_yield_scenarios"][0]["yield_pct"])
-        self.assertTrue(result["target_yield_basis"])
-        self.assertEqual(0, result["purchase_fee"])
+        with self.assertRaisesRegex(ValueError, "目标收益率依据"):
+            calculate_bottom_analysis(self._bottom_payload(target_yield_basis=""))
         with self.assertRaisesRegex(ValueError, "至少需要两个"):
             calculate_bottom_analysis(self._bottom_payload(target_yield_scenarios=[{"label": "单一", "yield_pct": 3}]))
         duplicate = self._bottom_payload()
         duplicate["cash_flows"].insert(1, {"date": "2028-09-30", "amount": 2, "kind": "coupon"})
         with self.assertRaisesRegex(ValueError, "不能在同日再次列入票息"):
             validate_bottom_analysis(duplicate)
+
+    def test_dynamic_curve_generates_base_stress_extreme(self):
+        payload = self._bottom_payload(
+            target_yield_policy="dynamic_market_curve",
+            target_yield_scenarios=None,
+            target_yield_basis="",
+            rate_benchmark={
+                "category": "investment_grade_credit",
+                "curve_name": "测试信用债曲线",
+                "rate_pct": 2.75,
+                "remaining_years": 2.4,
+                "as_of": "2026-09-30",
+                "source": "测试来源",
+                "interpolation_method": "linear",
+                "lower_tenor_years": 1,
+                "upper_tenor_years": 3,
+                "classification_reason": "普通民企代理曲线",
+                "status": "provided",
+            },
+        )
+        result = calculate_bottom_analysis(payload)
+        scenarios = result["target_yield_scenarios"]
+        self.assertEqual(["基准", "压力", "极端"], [item["label"] for item in scenarios])
+        self.assertEqual([2.75, 3.25, 3.75], [item["yield_pct"] for item in scenarios])
+        self.assertEqual([0, 50, 100], [item["spread_bps"] for item in scenarios])
+        self.assertEqual("dynamic_market_curve", result["calculation"]["target_yield_policy"])
+        self.assertIn("动态同期限市场曲线", result["target_yield_basis"])
+
+    def test_dynamic_curve_rejects_missing_or_unreliable_benchmark(self):
+        base = self._bottom_payload(target_yield_policy="dynamic_market_curve", target_yield_scenarios=None)
+        with self.assertRaisesRegex(ValueError, "缺少 rate_benchmark"):
+            calculate_bottom_analysis(base)
+        base["rate_benchmark"] = {"category": "treasury", "status": "missing"}
+        with self.assertRaisesRegex(ValueError, "状态不可靠"):
+            calculate_bottom_analysis(base)
+
+    def test_dynamic_curve_rejects_invalid_spread_order(self):
+        payload = self._bottom_payload(
+            target_yield_policy="dynamic_market_curve",
+            target_yield_scenarios=None,
+            rate_benchmark={"category": "treasury", "rate_pct": 2.0, "status": "provided"},
+            stress_spread_bps=100,
+            extreme_spread_bps=50,
+        )
+        with self.assertRaisesRegex(ValueError, "极端利差不能小于压力利差"):
+            calculate_bottom_analysis(payload)
 
     def test_validation_rejects_unknown_item_and_invalid_number(self):
         with self.assertRaisesRegex(ValueError, "未知核查项"):

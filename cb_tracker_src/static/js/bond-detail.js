@@ -1047,11 +1047,9 @@ function renderTargetPriceCalc(d) {
 }
 
 // ── 三个底部计算 ──────────────────────────────────────────────
-const DEFAULT_BOTTOM_SCENARIOS = [
-  { label: '合理情景', yield_pct: 3.5 },
-  { label: '压力情景', yield_pct: 4.0 },
-];
-const DEFAULT_BOTTOM_YIELD_BASIS = '按剩余期限、信用、流动性和市场环境综合设定；历史参考：1年以内2%、1—3年3%、3—5年4%。';
+const DEFAULT_BOTTOM_POLICY = 'dynamic_market_curve';
+const DEFAULT_BOTTOM_STRESS_BPS = 50;
+const DEFAULT_BOTTOM_EXTREME_BPS = 100;
 function _bottomIsoDate8(value) {
   const text = String(value || '');
   return /^\d{8}$/.test(text) ? `${text.slice(0, 4)}-${text.slice(4, 6)}-${text.slice(6, 8)}` : text;
@@ -1101,13 +1099,13 @@ function _bottomMarketFromHistory() {
 }
 
 function _bottomScenarioRows(scenarios) {
-  const rows = scenarios && scenarios.length ? scenarios : [
-    ...DEFAULT_BOTTOM_SCENARIOS,
-  ];
+  const rows = scenarios && scenarios.length ? scenarios : [];
+  if (!rows.length) return '<tr><td colspan="3" class="bottom-muted">请先填写动态曲线基准，系统将生成基准、压力、极端三档收益率。</td></tr>';
   return rows.map((scenario, index) => `
     <tr>
       <td><input class="bottom-scenario-label" data-index="${index}" value="${_xksEscape(scenario.label || '')}" placeholder="如合理情景" /></td>
       <td><input class="bottom-scenario-yield" data-index="${index}" type="number" step="0.1" value="${_xksEscape(scenario.yield_pct ?? '')}" placeholder="必填" /></td>
+      <td>${scenario.spread_bps != null ? `+${Number(scenario.spread_bps).toFixed(0)} bp` : '—'}</td>
     </tr>`).join('');
 }
 
@@ -1129,10 +1127,10 @@ function _bottomCashflowRows(cashflows) {
 }
 
 function renderBottomResult(calculation) {
-  if (!calculation) return '<div class="bottom-empty-result">填写至少两个收益率情景并保存后显示计算结果。</div>';
+  if (!calculation) return '<div class="bottom-empty-result">请先填写可靠的动态曲线基准，保存后生成基准、压力、极端三个理性底部。</div>';
   const rows = (calculation.rational_bottom_scenarios || []).map(item => `
     <tr>
-      <td>${_xksEscape(item.label)}<br><small>目标 ${Number(item.target_yield_pct).toFixed(2)}%</small></td>
+      <td>${_xksEscape(item.label)}<br><small>目标 ${Number(item.target_yield_pct).toFixed(2)}%${item.spread_bps != null ? `（+${Number(item.spread_bps).toFixed(0)}bp）` : ''}</small></td>
       <td>${Number(item.pretax_rational_bottom_price).toFixed(2)}<br><small>${item.pretax_distance != null ? `距底 ${Number(item.pretax_distance).toFixed(2)}，回撤 ${Number(item.pretax_downside_pct).toFixed(2)}%` : '无当前价格'}</small></td>
       <td>${item.after_tax_fee_rational_bottom_price != null ? `${Number(item.after_tax_fee_rational_bottom_price).toFixed(2)}<br><small>距底 ${Number(item.after_tax_fee_distance).toFixed(2)}，回撤 ${Number(item.after_tax_fee_downside_pct).toFixed(2)}%</small>` : '<span class="bottom-muted">税费资料不完整</span>'}</td>
     </tr>`).join('');
@@ -1157,7 +1155,11 @@ function renderBottomAnalysisCalc(d, saved) {
   const market = savedAnalysis.market && Object.keys(savedAnalysis.market).length
     ? savedAnalysis.market : _bottomMarketFromHistory();
   const cashflows = savedAnalysis.cash_flows || _defaultBottomCashflows(d);
-  const scenarios = savedAnalysis.target_yield_scenarios || DEFAULT_BOTTOM_SCENARIOS;
+  const scenarios = savedAnalysis.target_yield_scenarios || [];
+  const policy = savedAnalysis.target_yield_policy || (scenarios.length ? 'legacy_explicit' : DEFAULT_BOTTOM_POLICY);
+  const benchmark = savedAnalysis.rate_benchmark || {};
+  const stressBps = savedAnalysis.stress_spread_bps ?? DEFAULT_BOTTOM_STRESS_BPS;
+  const extremeBps = savedAnalysis.extreme_spread_bps ?? DEFAULT_BOTTOM_EXTREME_BPS;
   const sentimental = savedAnalysis.sentimental || {};
   const calculation = savedAnalysis.calculation;
   mount.innerHTML = `<div class="bottom-calc-section">
@@ -1166,11 +1168,30 @@ function renderBottomAnalysisCalc(d, saved) {
     <div class="bottom-input-grid">
       <label>结算日<input id="bottomSettlement" type="date" value="${_xksEscape(savedAnalysis.settlement_date || _bottomToday())}" /></label>
       <label>买入费用<input id="bottomPurchaseFee" type="number" step="0.0001" value="${_xksEscape(savedAnalysis.purchase_fee ?? 0)}" placeholder="默认0，可修改" /></label>
-      <label class="bottom-basis-field">目标收益率依据<textarea id="bottomYieldBasis" rows="2" placeholder="同期限利率、信用、期限、流动性和市场环境依据">${_xksEscape(savedAnalysis.target_yield_basis || DEFAULT_BOTTOM_YIELD_BASIS)}</textarea></label>
+      <label>收益率模式<select id="bottomYieldPolicy" onchange="toggleBottomYieldPolicy()"><option value="dynamic_market_curve"${policy === 'dynamic_market_curve' ? ' selected' : ''}>动态市场曲线</option><option value="legacy_explicit"${policy === 'legacy_explicit' ? ' selected' : ''}>旧版手动情景（兼容）</option></select></label>
+      <label class="bottom-basis-field">目标收益率依据<textarea id="bottomYieldBasis" rows="2" placeholder="动态曲线、数据日期、来源和利差依据">${_xksEscape(savedAnalysis.target_yield_basis || '')}</textarea></label>
+    </div>
+    <div id="bottomDynamicFields" class="bottom-dynamic-fields" oninput="previewBottomScenarios()">
+      <div class="bottom-subtitle">动态收益率基准（需要人工核对来源）</div>
+      <div class="bottom-input-grid">
+        <label>曲线类别<select id="bottomRateCategory"><option value="treasury"${benchmark.category === 'treasury' ? ' selected' : ''}>同期限国债</option><option value="investment_grade_credit"${benchmark.category === 'investment_grade_credit' ? ' selected' : ''}>投资级信用债代理</option><option value="high_risk_credit"${benchmark.category === 'high_risk_credit' ? ' selected' : ''}>高风险信用债代理</option></select></label>
+        <label>曲线名称<input id="bottomCurveName" value="${_xksEscape(benchmark.curve_name || '')}" placeholder="如中债国债收益率曲线" /></label>
+        <label>基准收益率（%）<input id="bottomRatePct" type="number" step="0.001" value="${_xksEscape(benchmark.rate_pct ?? '')}" placeholder="必填，不使用固定历史值" /></label>
+        <label>剩余期限（年）<input id="bottomRateYears" type="number" step="0.001" value="${_xksEscape(benchmark.remaining_years ?? '')}" /></label>
+        <label>数据日期<input id="bottomRateAsOf" type="date" value="${_xksEscape(benchmark.as_of || '')}" /></label>
+        <label>数据来源<input id="bottomRateSource" value="${_xksEscape(benchmark.source || '')}" placeholder="公告或曲线来源" /></label>
+        <label>插值方式<input id="bottomRateInterpolation" value="${_xksEscape(benchmark.interpolation_method || '')}" placeholder="direct / linear" /></label>
+        <label>下限期限（年）<input id="bottomRateLowerTenor" type="number" step="0.001" value="${_xksEscape(benchmark.lower_tenor_years ?? '')}" /></label>
+        <label>上限期限（年）<input id="bottomRateUpperTenor" type="number" step="0.001" value="${_xksEscape(benchmark.upper_tenor_years ?? '')}" /></label>
+        <label class="bottom-basis-field">主体分类依据<textarea id="bottomClassificationReason" rows="2" placeholder="国资/经营稳健/普通民企/风险信号等依据">${_xksEscape(benchmark.classification_reason || '')}</textarea></label>
+        <label>压力利差（bp）<input id="bottomStressBps" type="number" step="1" min="0" value="${_xksEscape(stressBps)}" /></label>
+        <label>极端利差（bp）<input id="bottomExtremeBps" type="number" step="1" min="0" value="${_xksEscape(extremeBps)}" /></label>
+      </div>
+      <div class="bottom-dynamic-note">系统将生成基准、压力（默认+50bp）和极端（默认+100bp）三档；利差是风险推演参数，不是市场事实。曲线缺失时不回退到历史固定收益率。</div>
     </div>
     <div class="bottom-subtitle">理性底部：至少两个目标收益率情景</div>
-    <div class="bottom-history-anchor">历史参照（只展示，不自动套用）：1年以内2%｜1—3年3%｜3—5年4%；个案可用3.5%合理、4%压力情景。</div>
-    <table class="bottom-scenario-table"><thead><tr><th>情景名称</th><th>目标收益率（%）</th></tr></thead><tbody id="bottomScenarioBody">${_bottomScenarioRows(scenarios)}</tbody></table>
+    <div class="bottom-history-anchor">动态模式会根据曲线基准自动生成三档；历史3%/3.5%/4%只作为历史参照，不作为当前默认值。</div>
+    <table class="bottom-scenario-table"><thead><tr><th>情景名称</th><th>目标收益率（%）</th><th>风险推演利差</th></tr></thead><tbody id="bottomScenarioBody">${_bottomScenarioRows(scenarios)}</tbody></table>
     <div class="bottom-subtitle">逐笔现金流（已根据付息信息自动填入；税额和费用默认0，可人工修正）</div>
     <div class="bottom-flow-wrap"><table class="bottom-flow-table"><thead><tr><th>日期</th><th>金额</th><th>类型</th><th>含末期利息</th><th>税额</th><th>费用</th><th></th></tr></thead><tbody id="bottomCashflowBody">${_bottomCashflowRows(cashflows)}</tbody></table></div>
     <button type="button" class="bottom-add-flow" onclick="addBottomCashflowRow()">＋ 添加现金流</button>
@@ -1187,6 +1208,32 @@ function renderBottomAnalysisCalc(d, saved) {
     <div id="bottomResultBody">${renderBottomResult(calculation)}</div>
     <div class="bottom-actions"><button type="button" class="quick-filter-btn reset-btn" onclick="resetBottomAnalysis()">重置底部</button><button type="button" class="quick-filter-btn bottom-save-btn" onclick="saveBottomAnalysis()">保存并计算</button></div>
   </div>`;
+  toggleBottomYieldPolicy();
+}
+
+function toggleBottomYieldPolicy() {
+  const policy = document.getElementById('bottomYieldPolicy')?.value;
+  const fields = document.getElementById('bottomDynamicFields');
+  if (fields) fields.style.display = policy === 'dynamic_market_curve' ? '' : 'none';
+  previewBottomScenarios();
+}
+
+function previewBottomScenarios() {
+  if (document.getElementById('bottomYieldPolicy')?.value !== 'dynamic_market_curve') return;
+  const rateRaw = document.getElementById('bottomRatePct')?.value;
+  const rate = Number(rateRaw);
+  const stress = Number(document.getElementById('bottomStressBps')?.value || 50);
+  const extreme = Number(document.getElementById('bottomExtremeBps')?.value || 100);
+  const body = document.getElementById('bottomScenarioBody');
+  if (!body || rateRaw === '' || rateRaw == null || !Number.isFinite(rate)) {
+    if (body) body.innerHTML = _bottomScenarioRows([]);
+    return;
+  }
+  body.innerHTML = _bottomScenarioRows([
+    { label: '基准', yield_pct: rate, spread_bps: 0 },
+    { label: '压力', yield_pct: rate + stress / 100, spread_bps: stress },
+    { label: '极端', yield_pct: rate + extreme / 100, spread_bps: extreme },
+  ]);
 }
 
 function addBottomCashflowRow() {
@@ -1216,12 +1263,34 @@ function _collectBottomAnalysis() {
     return flow;
   });
   const market = _bottomMarketFromHistory();
+  const policy = document.getElementById('bottomYieldPolicy')?.value || 'dynamic_market_curve';
+  const numberOrNull = id => {
+    const value = document.getElementById(id)?.value;
+    return value === '' || value == null ? null : Number(value);
+  };
+  const benchmark = {
+    category: document.getElementById('bottomRateCategory')?.value || '',
+    curve_name: document.getElementById('bottomCurveName')?.value.trim() || '',
+    rate_pct: numberOrNull('bottomRatePct'),
+    remaining_years: numberOrNull('bottomRateYears'),
+    as_of: document.getElementById('bottomRateAsOf')?.value || '',
+    source: document.getElementById('bottomRateSource')?.value.trim() || '',
+    interpolation_method: document.getElementById('bottomRateInterpolation')?.value.trim() || '',
+    lower_tenor_years: numberOrNull('bottomRateLowerTenor'),
+    upper_tenor_years: numberOrNull('bottomRateUpperTenor'),
+    classification_reason: document.getElementById('bottomClassificationReason')?.value.trim() || '',
+    status: 'provided',
+  };
   return {
     settlement_date: document.getElementById('bottomSettlement').value,
     bond_price: _bottomBondInfo && _bottomBondInfo['债现价'] != null ? Number(_bottomBondInfo['债现价']) : null,
     purchase_fee: document.getElementById('bottomPurchaseFee').value === '' ? null : Number(document.getElementById('bottomPurchaseFee').value),
+    target_yield_policy: policy === 'dynamic_market_curve' ? 'dynamic_market_curve' : null,
+    rate_benchmark: benchmark,
+    stress_spread_bps: numberOrNull('bottomStressBps') ?? 50,
+    extreme_spread_bps: numberOrNull('bottomExtremeBps') ?? 100,
     target_yield_basis: document.getElementById('bottomYieldBasis').value.trim(),
-    target_yield_scenarios: scenarios,
+    target_yield_scenarios: policy === 'dynamic_market_curve' ? null : scenarios,
     cash_flows: cashFlows,
     sentimental: {
       low: document.getElementById('bottomSentimentalLow').value === '' ? null : Number(document.getElementById('bottomSentimentalLow').value),
