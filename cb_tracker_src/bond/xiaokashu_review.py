@@ -347,7 +347,13 @@ def build_auto_fill(bond_info: Mapping[str, Any], *, as_of: date | datetime | No
     return result
 
 
-def _finite_number(value: Any, name: str, *, minimum: float | None = None) -> float:
+def _finite_number(
+    value: Any,
+    name: str,
+    *,
+    minimum: float | None = None,
+    maximum: float | None = None,
+) -> float:
     if isinstance(value, bool):
         raise ValueError(f"{name}：需要有限数值")
     try:
@@ -358,6 +364,8 @@ def _finite_number(value: Any, name: str, *, minimum: float | None = None) -> fl
         raise ValueError(f"{name}：需要有限数值")
     if minimum is not None and number < minimum:
         raise ValueError(f"{name}：必须大于等于 {minimum}")
+    if maximum is not None and number > maximum:
+        raise ValueError(f"{name}：必须小于等于 {maximum}")
     return number
 
 
@@ -397,7 +405,9 @@ def validate_bottom_analysis(raw: Any) -> dict[str, Any]:
             raise ValueError("rate_benchmark.category 必须是 treasury/investment_grade_credit/high_risk_credit")
         if benchmark_raw.get("rate_pct") in (None, ""):
             raise ValueError("动态收益率缺少 rate_benchmark.rate_pct；不能回退到固定历史收益率")
-        rate_pct = _finite_number(benchmark_raw.get("rate_pct"), "rate_benchmark.rate_pct")
+        rate_pct = _finite_number(
+            benchmark_raw.get("rate_pct"), "rate_benchmark.rate_pct", minimum=-99, maximum=1000
+        )
         if rate_pct <= -100:
             raise ValueError("rate_benchmark.rate_pct 必须大于 -100%")
         stress_spread = _finite_number(
@@ -410,6 +420,16 @@ def validate_bottom_analysis(raw: Any) -> dict[str, Any]:
         )
         if extreme_spread < stress_spread:
             raise ValueError("极端利差不能小于压力利差")
+        # 动态曲线必须能被复核，不能只提交一个裸收益率数字。
+        for key, label in (
+            ("curve_name", "曲线名称"),
+            ("as_of", "曲线数据日期"),
+            ("source", "曲线来源"),
+            ("interpolation_method", "曲线插值方式"),
+        ):
+            if benchmark_raw.get(key) in (None, ""):
+                raise ValueError(f"动态收益率缺少 {label}，无法复核曲线口径")
+        _required_iso_date(benchmark_raw.get("as_of"), "曲线数据日期")
         dynamic_meta = {
             key: benchmark_raw.get(key)
             for key in (
@@ -451,7 +471,9 @@ def validate_bottom_analysis(raw: Any) -> dict[str, Any]:
         label = str(scenario.get("label") or "").strip()
         if not label:
             raise ValueError(f"收益率情景 {index + 1} 缺少名称")
-        yield_pct = _finite_number(scenario.get("yield_pct"), f"收益率情景 {index + 1}")
+        yield_pct = _finite_number(
+            scenario.get("yield_pct"), f"收益率情景 {index + 1}", minimum=-99, maximum=1000
+        )
         if yield_pct <= -100:
             raise ValueError(f"收益率情景 {index + 1} 必须大于 -100%")
         item = {"label": label, "yield_pct": yield_pct}
@@ -472,7 +494,9 @@ def validate_bottom_analysis(raw: Any) -> dict[str, Any]:
         flow_date = _required_iso_date(flow.get("date"), f"现金流 {index + 1} 日期")
         if flow_date <= settlement:
             raise ValueError("底部测算只纳入结算日后有权取得的现金流")
-        amount = _finite_number(flow.get("amount"), f"现金流 {index + 1} 金额", minimum=0)
+        amount = _finite_number(
+            flow.get("amount"), f"现金流 {index + 1} 金额", minimum=0, maximum=1e9
+        )
         kind = str(flow.get("kind") or "")
         if kind not in {"coupon", "redemption", "other"}:
             raise ValueError("现金流类型只能是 coupon/redemption/other")
@@ -498,10 +522,10 @@ def validate_bottom_analysis(raw: Any) -> dict[str, Any]:
             # 缺税额或费用时不能把折现结果当成税后净额口径。
             all_net_complete = False
         item["tax"] = 0 if tax_value in (None, "") else _finite_number(
-            tax_value, f"现金流 {index + 1} 税费", minimum=0
+            tax_value, f"现金流 {index + 1} 税费", minimum=0, maximum=1e9
         )
         item["fee"] = 0 if fee_value in (None, "") else _finite_number(
-            fee_value, f"现金流 {index + 1} 费用", minimum=0
+            fee_value, f"现金流 {index + 1} 费用", minimum=0, maximum=1e9
         )
         flows.append(item)
 

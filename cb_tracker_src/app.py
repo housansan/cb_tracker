@@ -1889,6 +1889,13 @@ def api_xiaokashu_review_post():
         return jsonify({"success": False, "message": f"不支持的 SOP 版本：{version}"}), 400
     try:
         items = validate_review_items(data.get("items"))
+        # 接口允许局部保存；与数据库已有条目合并，避免两个标签页或旧版
+        # 客户端提交局部快照时意外清空其他核查记录。
+        saved = query_xiaokashu_review(bond_code, version)
+        if saved:
+            merged_items = dict(saved.get("items") or {})
+            merged_items.update(items)
+            items = validate_review_items(merged_items)
         summary = summarize_review(items)
         upsert_xiaokashu_review(bond_code, version, items, summary["status"])
         saved = query_xiaokashu_review(bond_code, version)

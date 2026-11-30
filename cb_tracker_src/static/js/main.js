@@ -6,6 +6,7 @@ const pageSize          = 20;
 let mainChart           = null;
 let remainChart         = null;
 let lastLoadedBondCode  = ""; // 记录上次加载基础信息的债券代码
+let pendingBondInfoCode = ""; // 当前基础信息请求，允许乱序响应安全丢弃
 
 // ── 工具函数 ─────────────────────────────────────────────
 function fmtDate(d) {

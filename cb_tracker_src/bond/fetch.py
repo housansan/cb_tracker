@@ -228,7 +228,13 @@ def fetch_all_cb_remaining() -> dict:
             if not code:
                 continue
             try:
-                remain = round(float(f20) * 100 / float(price) / 1e8, 2)
+                price_value = float(price)
+                market_value = float(f20)
+                remain = market_value * 100 / price_value / 1e8
+                if not (math.isfinite(price_value) and math.isfinite(market_value)
+                        and math.isfinite(remain) and price_value > 0 and remain >= 0):
+                    continue
+                remain = round(remain, 2)
                 result[code] = remain
             except Exception:
                 pass

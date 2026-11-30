@@ -81,7 +81,9 @@ def evaluate_xiaokashu_screen(
     missing: list[str] = []
 
     is_expired = expire_date is not None and expire_date <= evaluation_date
-    is_pending = listing_date is None and bond_price is None
+    # 价格接口偶尔会给出占位价；没有有效上市日期时，不能仅凭价格
+    # 把未上市债券当作在市候选。
+    is_pending = listing_date is None
     is_active = not delist_date and "退" not in bond_name and not is_expired and not is_pending
 
     if delist_date or "退" in bond_name:

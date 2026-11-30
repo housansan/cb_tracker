@@ -83,6 +83,14 @@ class XiaokashuScreenTests(unittest.TestCase):
                 self.assertEqual("fail", result["status"])
                 self.assertFalse(result["metrics"]["is_active"])
 
+    def test_missing_listing_date_fails_even_when_price_is_present(self):
+        result = evaluate_xiaokashu_screen(
+            candidate(**{"上市日期": "", "债现价": 101.2}), as_of=AS_OF
+        )
+        self.assertEqual("fail", result["status"])
+        self.assertFalse(result["metrics"]["is_active"])
+        self.assertTrue(any("尚未上市" in reason for reason in result["reasons"]))
+
     def test_db_and_fallback_record_shapes_get_same_payload(self):
         db_record = candidate()
         fallback_record = dict(candidate())

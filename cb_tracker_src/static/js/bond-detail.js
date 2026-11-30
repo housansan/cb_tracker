@@ -1,18 +1,25 @@
 // ── 基础信息 ─────────────────────────────────────────────
 async function loadBondInfo(bondCode) {
   if (!bondCode) return;
-  lastLoadedBondCode = bondCode;
+  // 先记录目标代码用于丢弃乱序响应；只有成功后才更新已加载代码，
+  // 这样同一只债请求失败后仍可重试。
+  pendingBondInfoCode = bondCode;
   document.getElementById("infoContent").innerHTML = '<div class="info-loading">正在加载基础信息...</div>';
   document.getElementById("infoUpdateTime").textContent = "";
   try {
     const res = await fetch(`/api/bond_info?bond_code=${encodeURIComponent(bondCode)}`);
     const json = await res.json();
     // 连续切换债券时响应可能乱序返回，晚到的旧响应不能覆盖当前这只债
-    if (lastLoadedBondCode !== bondCode) return;
+    if (pendingBondInfoCode !== bondCode) return;
     if (!json.success) {
       document.getElementById("infoContent").innerHTML = `<div class="info-error">⚠ ${json.message}</div>`;
+      if (pendingBondInfoCode === bondCode) {
+        pendingBondInfoCode = '';
+        lastLoadedBondCode = '';
+      }
       return;
     }
+    lastLoadedBondCode = bondCode;
     renderBondInfo(json.data);
     loadBottomAnalysis(bondCode);
     // 显示 Tab 区，重置加载状态
@@ -53,6 +60,10 @@ async function loadBondInfo(bondCode) {
       ? delistDate.replace(/(\d{4})(\d{2})(\d{2})/, "$1-$2-$3")
       : fmtDate(new Date());
   } catch (e) {
+    if (pendingBondInfoCode === bondCode) {
+      pendingBondInfoCode = '';
+      lastLoadedBondCode = '';
+    }
     document.getElementById("infoContent").innerHTML = `<div class="info-error">⚠ 加载失败：${e.message}</div>`;
   }
 }

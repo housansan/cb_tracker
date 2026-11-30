@@ -140,6 +140,17 @@ class XiaokashuReviewTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "极端利差不能小于压力利差"):
             calculate_bottom_analysis(payload)
 
+    def test_dynamic_curve_requires_reproducible_source_metadata(self):
+        payload = self._bottom_payload(
+            target_yield_policy="dynamic_market_curve",
+            target_yield_scenarios=None,
+            rate_benchmark={
+                "category": "treasury", "rate_pct": 2.0, "status": "provided",
+            },
+        )
+        with self.assertRaisesRegex(ValueError, "曲线名称"):
+            calculate_bottom_analysis(payload)
+
     def test_validation_rejects_unknown_item_and_invalid_number(self):
         with self.assertRaisesRegex(ValueError, "未知核查项"):
             validate_review_items({"not_a_field": valid_item()})
