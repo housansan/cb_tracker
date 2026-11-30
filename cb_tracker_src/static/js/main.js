@@ -1,5 +1,6 @@
 // ── 全局状态 ─────────────────────────────────────────────
 let allData             = [];
+let allDataBondCode     = ""; // allData 属于哪只债，防止换债后把旧行情当成新债的数据
 let currentPage         = 1;
 const pageSize          = 20;
 let mainChart           = null;
@@ -50,6 +51,9 @@ async function queryData() {
 
   // 仅在债券代码变化时才重新获取基础信息
   if (bondCode !== lastLoadedBondCode) {
+    // 换债时立刻丢弃上一只债的历史行情，否则底部面板会读到旧数据
+    allData = [];
+    allDataBondCode = "";
     loadBondInfo(bondCode);
   }
 
@@ -74,6 +78,7 @@ async function queryData() {
     }
 
     allData      = json.data.reverse(); // 时间正序
+    allDataBondCode = bondCode;
     if (typeof refreshBottomMarketObservation === 'function') refreshBottomMarketObservation();
     currentPage  = 1;
     renderStats(bondCode, allData);
@@ -155,6 +160,7 @@ function openDetail(bondCode) {
   loadBondInfo(bondCode);
   // 重置图表区域
   allData = [];
+  allDataBondCode = "";
   document.getElementById('statsBar').style.display        = 'none';
   document.getElementById('chartCard').style.display       = 'none';
   document.getElementById('remainChartCard').style.display = 'none';

@@ -217,6 +217,13 @@ def summarize_review(items: Mapping[str, Mapping[str, Any]]) -> dict[str, Any]:
     completed_statuses = {"provided", "verified", "not_announced", "not_applicable"}
     resolved_statuses = {"verified", "not_announced", "not_applicable"}
 
+    # 库里可能残留旧版本清单的条目或脏数据，汇总时直接忽略，避免整页打不开。
+    items = {
+        item_id: value
+        for item_id, value in (items or {}).items()
+        if item_id in ITEMS and isinstance(value, Mapping)
+    }
+
     hard_risks = [
         item_id for item_id, value in items.items()
         if ITEMS[item_id].get("hard_gate")
@@ -366,7 +373,9 @@ def validate_bottom_analysis(raw: Any) -> dict[str, Any]:
 
     Missing purchase/tax/fee values are normalized to zero so the default
     coupon schedule can be calculated immediately. Users can overwrite them
-    with actual costs before treating the result as a net estimate.
+    with actual costs before treating the result as a net estimate. Flows that
+    omit tax or fee clear ``tax_complete``, which makes the calculation attach
+    a note instead of presenting the zero-tax number as a true net figure.
     """
     if raw is None:
         raw = {}
@@ -484,6 +493,10 @@ def validate_bottom_analysis(raw: Any) -> dict[str, Any]:
             item["includes_final_coupon"] = includes_final_coupon
         tax_value = flow.get("tax", 0)
         fee_value = flow.get("fee", 0)
+        if ("tax" not in flow or tax_value in (None, "")
+                or "fee" not in flow or fee_value in (None, "")):
+            # 缺税额或费用时不能把折现结果当成税后净额口径。
+            all_net_complete = False
         item["tax"] = 0 if tax_value in (None, "") else _finite_number(
             tax_value, f"现金流 {index + 1} 税费", minimum=0
         )
@@ -563,7 +576,7 @@ def calculate_bottom_analysis(raw: Any) -> dict[str, Any]:
     net_flows = [
         (_required_iso_date(flow["date"], "现金流日期"), flow["amount"] - flow["tax"] - flow["fee"])
         for flow in data["cash_flows"]
-    ] if net_complete else []
+    ]
     current_price = data.get("bond_price")
     results = []
     for scenario in data["target_yield_scenarios"]:
@@ -580,15 +593,15 @@ def calculate_bottom_analysis(raw: Any) -> dict[str, Any]:
         if current_price is not None and current_price > 0:
             item["pretax_distance"] = round(current_price - pretax, 4)
             item["pretax_downside_pct"] = round((pretax / current_price - 1) * 100, 4)
-        if net_complete:
-            net = sum(amount / (1 + rate) ** ((day - settlement).days / 365.0) for day, amount in net_flows)
-            net -= data["purchase_fee"] or 0
-            item["after_tax_fee_rational_bottom_price"] = round(net, 4)
-            if current_price is not None and current_price > 0:
-                item["after_tax_fee_distance"] = round(current_price - net, 4)
-                item["after_tax_fee_downside_pct"] = round((net / current_price - 1) * 100, 4)
-        else:
-            item["net_note"] = "税费资料不完整，仅计算税前理性底部。"
+        net = sum(amount / (1 + rate) ** ((day - settlement).days / 365.0) for day, amount in net_flows)
+        net -= data["purchase_fee"] or 0
+        item["after_tax_fee_rational_bottom_price"] = round(net, 4)
+        if current_price is not None and current_price > 0:
+            item["after_tax_fee_distance"] = round(current_price - net, 4)
+            item["after_tax_fee_downside_pct"] = round((net / current_price - 1) * 100, 4)
+        if not net_complete:
+            # 未填税费的现金流按 0 计算，此时「税后」只是口径占位，不是真实净额。
+            item["net_note"] = "部分现金流未填税额或费用，已按 0 计算，税后结果不能当作净额口径。"
         results.append(item)
 
     sentimental = data["sentimental"]

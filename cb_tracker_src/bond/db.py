@@ -51,6 +51,7 @@ CREATE TABLE IF NOT EXISTS t_bond_info (
     coupon_pay_dates VARCHAR(500),                                          -- 付息日列表 JSON数组字符串
     strong_redeem_status VARCHAR(20),                                      -- 强赎状态：强赎中/临近强赎/无
     putback_status  VARCHAR(20),                                          -- 回售状态：回售中/临近回售/无
+    region           VARCHAR(50),                                          -- 地区（人工标注，由 update_bond_region 写入）
     created_at       TIMESTAMP         NOT NULL DEFAULT CURRENT_TIMESTAMP,  -- 首次入库时间
     updated_at       TIMESTAMP         NOT NULL DEFAULT CURRENT_TIMESTAMP   -- 最后更新时间
 );
@@ -173,6 +174,7 @@ def init_db(db_dir: str) -> None:
         ("issue_size_original", "INTEGER UNSIGNED"),
         ("strong_redeem_status", "VARCHAR(20)"),
         ("putback_status", "VARCHAR(20)"),
+        ("region", "VARCHAR(50)"),
     ]
     
     for col_name, col_def in _BOND_INFO_NEW_COLUMNS:
@@ -1053,7 +1055,9 @@ def history_df_to_daily_rows(bond_code: str, df) -> list:
             "low":               _to_int_safe(r.get("最低价"), 100),
             "close":             close_raw,
             "volume":            _to_int_safe(r.get("成交量"), 1),
-            "amount":            _to_int_safe(r.get("成交量"), 1),
+            # 成交额×100（元）。上游 K 线目前不返回成交额，缺失时写 NULL，
+            # 不能拿成交量顶替，否则列存的是另一个量纲的数。
+            "amount":            _to_int_safe(r.get("成交额"), 100),
             "conv_premium_rate": premium_raw,
             "ytm":               _to_int_safe(r.get("到期收益率"), 10000, signed=True),
             "conv_value":        _to_int_safe(r.get("转股价值"), 100),

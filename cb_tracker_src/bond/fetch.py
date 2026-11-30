@@ -6,7 +6,7 @@ import akshare as ak
 import pandas as pd
 import requests
 
-from bond.cache import get_cache, set_cache
+from bond.cache import get_cache, set_cache, write_local_cache
 from config import NETWORK_CONFIG
 
 logger = logging.getLogger("bond_history")
@@ -194,6 +194,7 @@ def fetch_all_cb_remaining() -> dict:
     page = 1
     total = 999
     all_items = []
+    complete = False
 
     try:
         while len(all_items) < total:
@@ -216,8 +217,9 @@ def fetch_all_cb_remaining() -> dict:
             all_items.extend(items)
             logger.debug("fetch_all_cb_remaining page=%d +%d %d/%d", page, len(items), len(all_items), total)
             page += 1
-            if page > 1:
-                time.sleep(0.2)
+            time.sleep(0.2)
+        else:
+            complete = True
 
         for item in all_items:
             code  = str(item.get("f12", "")).strip()
@@ -231,8 +233,15 @@ def fetch_all_cb_remaining() -> dict:
             except Exception:
                 pass
 
-        set_cache(cache_key, result)
-        logger.info("全市场可转债剩余规模获取成功，共 %d 只", len(result))
+        if complete and result:
+            set_cache(cache_key, result)
+            logger.info("全市场可转债剩余规模获取成功，共 %d 只", len(result))
+        else:
+            # 分页中断时结果不完整，不能缓存一整天：列表页的「剩余规模」和
+            # 小卡叔初筛的规模闸门都以这份数据为首选来源。
+            set_cache(fail_key, time.time())
+            logger.warning("全市场可转债剩余规模不完整（已取 %d/%d 条），本次不写缓存",
+                           len(all_items), total)
     except Exception as e:
         logger.error("获取全市场可转债剩余规模失败：%s", e)
         # 记录失败时间戳，冷却期内不重试
@@ -324,6 +333,7 @@ def fetch_bond_adj_logs(bond_code: str) -> list:
         if df is None or df.empty:
             logger.info("可转债 [%s] 无转股价调整记录", pure)
             set_cache(local_key, [])
+            write_local_cache(local_key, [])
             return []
         records = []
         for _, row in df.iterrows():
@@ -346,6 +356,9 @@ def fetch_bond_adj_logs(bond_code: str) -> list:
                 record[col] = val
             records.append(record)
         set_cache(local_key, records)
+        # 同时落地文件缓存：列表页用 read_local_cache 判断 has_adj_logs，
+        # 内存缓存次日失效且不跨进程，只写内存会让该标记恒为 False。
+        write_local_cache(local_key, records)
         logger.info("可转债 [%s] 转股价调整记录获取成功，共 %d 条", pure, len(records))
         return records
     except Exception as e:

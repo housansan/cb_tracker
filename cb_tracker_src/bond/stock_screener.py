@@ -446,8 +446,9 @@ def execute_strategy(raw_stocks: list, steps: list, market: str = "a_share") -> 
         if t == "range":
             field = step.get("field")
             op_fn = _ops.get(step.get("op", ">="))
-            value = _safe_float(step.get("value", 0)) or 0.0
-            if field and op_fn:
+            value = _safe_float(step.get("value"))
+            # 阈值无法解析时跳过该步，不能退化成「阈值 0」——那会悄悄放过几乎整个市场
+            if field in _FIELD_LABELS and op_fn and value is not None:
                 current = [
                     s for s in current
                     if s.get(field) is not None and op_fn(float(s[field]), value)
@@ -458,7 +459,7 @@ def execute_strategy(raw_stocks: list, steps: list, market: str = "a_share") -> 
             is_desc = step.get("dir", "asc") == "desc"
             limit   = step.get("limit")         # None / 0 → 不限数量，只排序
             skip_np = step.get("skip_non_positive", True)
-            if field:
+            if field in _FIELD_LABELS:
                 pool = [s for s in current if s.get(field) is not None]
                 if skip_np:
                     pool = [s for s in pool if float(s[field]) > 0]
@@ -501,7 +502,7 @@ def execute_strategy(raw_stocks: list, steps: list, market: str = "a_share") -> 
                 is_desc = dim.get("dir", "asc") == "desc"
                 limit   = dim.get("limit")
                 skip_np = dim.get("skip_non_positive", True)
-                if not field:
+                if field not in _FIELD_LABELS:
                     continue
                 pool = [s for s in current if s.get(field) is not None]
                 if skip_np:

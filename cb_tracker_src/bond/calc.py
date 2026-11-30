@@ -5,6 +5,8 @@ import logging
 import akshare as ak
 import pandas as pd
 
+from bond.db import _parse_redeem_price
+
 logger = logging.getLogger("bond_history")
 
 
@@ -15,6 +17,42 @@ def parse_coupon_rates(interest_rate_explain: str) -> list:
     """
     rates = re.findall(r'(\d+(?:\.\d+)?)%', interest_rate_explain)
     return [float(r) for r in rates]
+
+
+def build_annual_pay_schedule(value_date, expire_date, coupon_rates: list) -> tuple:
+    """
+    由起息日、到期日和各年票息率生成（付息日列表, 对齐后的票息率列表）。
+
+    末期利息已含在到期赎回价中，调用方把最后一个付息日当作赎回日处理。
+    两点约定：
+      - 到期兑付日（EXPIRE_DATE）通常比最后一个付息周年晚几个交易日，此时用
+        兑付日「替换」最后一个付息周年，而不是在其后追加——追加会凭空多出一期票息。
+      - 少数债券（多为已到期）数据源的 VALUE_DATE 是「本期起息日」而非发行起息日，
+        这时推不出完整周年序列。票息率按尾部对齐，避免把第一年的利率安到末期上。
+
+    :return: (pay_dates, rates)；无法生成时返回 ([], coupon_rates)
+    """
+    if not coupon_rates or pd.isna(value_date) or pd.isna(expire_date):
+        return [], coupon_rates
+
+    pay_dates = []
+    for i in range(1, len(coupon_rates) + 1):
+        try:
+            pd_date = value_date.replace(year=value_date.year + i)
+        except ValueError:
+            pd_date = value_date.replace(year=value_date.year + i, day=28)
+        if pd_date <= expire_date:
+            pay_dates.append(pd_date)
+
+    if not pay_dates:
+        pay_dates = [expire_date]
+    elif pay_dates[-1] != expire_date:
+        pay_dates[-1] = expire_date
+
+    rates = coupon_rates[-len(pay_dates):]
+    while len(rates) < len(pay_dates):
+        rates.insert(0, rates[0])
+    return pay_dates, rates
 
 
 def calc_ytm(price: float, cashflows: list, times: list) -> float:
@@ -68,28 +106,14 @@ def calc_ytm_series(df: pd.DataFrame, bond_code: str) -> pd.Series:
         if pd.isna(value_date) or pd.isna(expire_date):
             return pd.Series([float('nan')] * len(df))
 
-        # 到期赎回价（从 REDEEM_CLAUSE 中提取赎回比例，如 "107%"）
+        # 到期赎回价 —— 与实时 YTM 走同一个解析器，避免历史序列和列表页口径不一致
         redeem_clause = str(info.get("REDEEM_CLAUSE", ""))
-        m = re.search(r'面值的(\d+(?:\.\d+)?)%', redeem_clause)
-        redeem_ratio = float(m.group(1)) / 100 if m else (1 + coupon_rates[-1] / 100)
-        redeem_price = 100 * redeem_ratio  # 含最后一期利息的赎回价
+        redeem_price = _parse_redeem_price(redeem_clause, rate_explain, coupon_rates)  # 含最后一期利息的赎回价
 
         # 付息日列表（每年付息一次，付息日为 value_date 的月日）
-        pay_dates = []
-        for i in range(1, len(coupon_rates) + 1):
-            try:
-                pd_date = value_date.replace(year=value_date.year + i)
-            except ValueError:
-                pd_date = value_date.replace(year=value_date.year + i, day=28)
-            if pd_date <= expire_date:
-                pay_dates.append(pd_date)
-        # 确保最后一个付息日是到期日
-        if not pay_dates or pay_dates[-1] != expire_date:
-            pay_dates.append(expire_date)
-        # 对应的票息率（取前 len(pay_dates) 个，不足时用最后一个补齐）
-        coupon_rates = coupon_rates[:len(pay_dates)]
-        while len(coupon_rates) < len(pay_dates):
-            coupon_rates.append(coupon_rates[-1])
+        pay_dates, coupon_rates = build_annual_pay_schedule(value_date, expire_date, coupon_rates)
+        if not pay_dates:
+            return pd.Series([float('nan')] * len(df))
 
         ytm_list = []
         for _, row in df.iterrows():

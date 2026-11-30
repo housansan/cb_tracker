@@ -18,7 +18,7 @@ from bond.fetch import (
     fetch_bond_adj_logs,
     get_stock_history,
 )
-from bond.calc import parse_coupon_rates, calc_ytm_series
+from bond.calc import parse_coupon_rates, calc_ytm_series, build_annual_pay_schedule
 from bond.db import (
     query_daily,
     query_daily_latest_date,
@@ -345,22 +345,7 @@ def get_bond_info(bond_code: str) -> dict:
                 redeem_price = round(100 * redeem_ratio, 4)
 
                 # 生成付息日列表
-                pay_dates = []
-                if coupon_rates and not pd.isna(value_date) and not pd.isna(expire_date):
-                    for i in range(1, len(coupon_rates) + 1):
-                        try:
-                            pd_date = value_date.replace(year=value_date.year + i)
-                        except ValueError:
-                            pd_date = value_date.replace(year=value_date.year + i, day=28)
-                        if pd_date <= expire_date:
-                            pay_dates.append(pd_date)
-                    if not pay_dates or pay_dates[-1] != expire_date:
-                        pay_dates.append(expire_date)
-                    rates_used = coupon_rates[:len(pay_dates)]
-                    while len(rates_used) < len(pay_dates):
-                        rates_used.append(coupon_rates[-1])
-                else:
-                    rates_used = coupon_rates
+                pay_dates, rates_used = build_annual_pay_schedule(value_date, expire_date, coupon_rates)
 
                 coupon_info = {
                     "起息日":     value_date.strftime("%Y%m%d") if not pd.isna(value_date) else "",
@@ -456,22 +441,7 @@ def fetch_bond_detail_only(bond_code: str) -> dict:
         redeem_price = round(100 * redeem_ratio, 4)
 
         # 生成付息日列表
-        pay_dates = []
-        if coupon_rates and not pd.isna(value_date) and not pd.isna(expire_date):
-            for i in range(1, len(coupon_rates) + 1):
-                try:
-                    pd_date = value_date.replace(year=value_date.year + i)
-                except ValueError:
-                    pd_date = value_date.replace(year=value_date.year + i, day=28)
-                if pd_date <= expire_date:
-                    pay_dates.append(pd_date)
-            if not pay_dates or pay_dates[-1] != expire_date:
-                pay_dates.append(expire_date)
-            rates_used = coupon_rates[:len(pay_dates)]
-            while len(rates_used) < len(pay_dates):
-                rates_used.append(coupon_rates[-1])
-        else:
-            rates_used = coupon_rates
+        pay_dates, rates_used = build_annual_pay_schedule(value_date, expire_date, coupon_rates)
 
         coupon_info = {
             "起息日":     value_date.strftime("%Y%m%d") if not pd.isna(value_date) else "",

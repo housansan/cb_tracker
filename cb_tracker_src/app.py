@@ -7,7 +7,7 @@ from bond.db import (
     query_alerts, add_alert, delete_alert, query_note, upsert_note, delete_note,
     query_xiaokashu_review, upsert_xiaokashu_review, delete_xiaokashu_review,
 )
-from bond.cache import read_local_cache
+from bond.cache import get_cache, read_local_cache
 from bond.fetch import fetch_all_cb_remaining
 from bond.history import build_cashflows_from_coupon_info
 from bond.calc import calc_ytm
@@ -1836,6 +1836,13 @@ def _xiaokashu_auto_fill(bond_code: str) -> dict:
         info["债现价"] = prices.get("债现价")
         info["正股价"] = prices.get("正股价")
         info["转股溢价率"] = prices.get("转股溢价率")
+        # 列表页优先使用全市场实时剩余规模；详情页应复用同一份已在内存
+        # 中的缓存，避免把数据库里的历史发行余额带入 SOP。这里不触发
+        # fetch_all_cb_remaining()，保持打开核查页不新增网络请求的约定。
+        remaining_map = get_cache("all_cb_remaining") or {}
+        latest_remaining = remaining_map.get(str(bond_code).zfill(6))
+        if latest_remaining is not None:
+            info["剩余规模"] = latest_remaining
         coupon_info = info.get("付息信息") or {}
         info["到期收益率"] = _calc_pretax_ytm(
             info.get("债现价"),

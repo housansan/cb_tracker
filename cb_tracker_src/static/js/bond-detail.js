@@ -7,6 +7,8 @@ async function loadBondInfo(bondCode) {
   try {
     const res = await fetch(`/api/bond_info?bond_code=${encodeURIComponent(bondCode)}`);
     const json = await res.json();
+    // 连续切换债券时响应可能乱序返回，晚到的旧响应不能覆盖当前这只债
+    if (lastLoadedBondCode !== bondCode) return;
     if (!json.success) {
       document.getElementById("infoContent").innerHTML = `<div class="info-error">⚠ ${json.message}</div>`;
       return;
@@ -127,7 +129,9 @@ function renderBondInfo(d) {
 
   document.getElementById("infoContent").innerHTML =
     headerHtml + kpiHtml + detailHtml + renderTargetPriceCalc(d) + '<div id="bottomAnalysisMount"></div>';
-  renderBottomAnalysisCalc(d, {});
+  // 这里只记下基础信息，面板由 loadBottomAnalysis 带着已保存的底部数据渲染一次，
+  // 避免先用空数据渲染、再被异步结果覆盖（两次渲染会丢掉中间的用户输入）。
+  _bottomBondInfo = d;
 }
 
 // ── 详情 Tab 切换 ─────────────────────────────────────────
@@ -222,12 +226,28 @@ async function loadXiaokashuReview(bondCode) {
   try {
     const res = await fetch(`/api/xiaokashu_review?bond_code=${encodeURIComponent(bondCode)}`);
     const json = await res.json();
+    if (_xiaokashuBondCode !== bondCode) return;   // 已经切到别的债，丢弃这次响应
     if (!json.success) {
       loading.textContent = `⚠ ${json.message || '加载失败'}`;
       return;
     }
     _xiaokashuDefinition = json.definition;
-    _xiaokashuItems = { ...(json.auto_fill || {}), ...((json.review && json.review.items) || {}) };
+    const autoFill = json.auto_fill || {};
+    const savedItems = (json.review && json.review.items) || {};
+    _xiaokashuItems = { ...autoFill, ...savedItems };
+    // 保存时会把所有条目（含仅系统带入的）一起入库，若让旧快照无条件覆盖，
+    // 债现价/到期收益率/剩余年限这类实时字段保存一次后就再也不刷新了。
+    // 因此凡是保存记录仍标着「自动带入」来源的条目，一律用本次最新带入值，
+    // 只保留人工写过的备注和状态理由。
+    Object.keys(autoFill).forEach(id => {
+      const saved = savedItems[id];
+      if (!saved || !String(saved.source || '').includes('自动带入')) return;
+      _xiaokashuItems[id] = {
+        ...autoFill[id],
+        note: saved.note || '',
+        reason: saved.reason || '',
+      };
+    });
     const bottomCalculation = json.bottom_analysis && json.bottom_analysis.calculation;
     const bottomItems = bottomCalculation
       ? (bottomCalculation.rational_bottom_scenarios || []).map(item => {
@@ -1090,13 +1110,15 @@ function _defaultBottomCashflows(d) {
   const rates = ci['票息率列表'] || [];
   const redeem = ci['赎回价'];
   const today = _bottomToday();
+  const lastIndex = dates.length - 1;
   return dates.map((rawDate, index) => {
     const iso = _bottomIsoDate8(rawDate);
-    if (!iso || iso <= today) return null;
-    const last = index === dates.length - 1;
+    const last = index === lastIndex;
+    // 已过日期不计入底部测算；但末期赎回必须保留，否则后端会以「缺少 redemption 终值」整体拒掉
+    if (!iso || (iso <= today && !last)) return null;
     return {
       date: iso,
-      amount: last ? redeem : (rates[index] != null ? 100 * Number(rates[index]) / 100 : ''),
+      amount: last ? (redeem ?? '') : (rates[index] != null ? Number(rates[index]) : ''),
       kind: last ? 'redemption' : 'coupon',
       includes_final_coupon: last,
       tax: 0,
@@ -1107,7 +1129,11 @@ function _defaultBottomCashflows(d) {
 
 function _bottomMarketFromHistory() {
   if (!Array.isArray(allData) || !allData.length) return {};
-  const rows = allData.filter(row => row['最低价'] != null || row['收盘价'] != null);
+  // allData 是「上一次点查询」的历史行情。在输入框换成另一只债再查询时，
+  // 新债的基础信息会先渲染，此时 allData 还是旧债的数据，直接拿来当市场底部
+  // 会把别的债的最低价写进这只债的记录里。
+  if (allDataBondCode && _bottomBondCode && allDataBondCode !== _bottomBondCode) return {};
+  const rows = allData.filter(row => Number.isFinite(Number(row['最低价'] ?? row['收盘价'])));
   if (!rows.length) return {};
   const lowRow = rows.reduce((best, row) => {
     const value = Number(row['最低价'] ?? row['收盘价']);
@@ -1125,12 +1151,13 @@ function _bottomMarketFromHistory() {
 
 function _bottomScenarioRows(scenarios) {
   const rows = scenarios && scenarios.length ? scenarios : [];
-  if (!rows.length) return '<tr><td colspan="3" class="bottom-muted">请先填写动态曲线基准，系统将生成基准、压力、极端三档收益率。</td></tr>';
+  if (!rows.length) return '<tr><td colspan="4" class="bottom-muted">动态模式：填写曲线基准后自动生成基准、压力、极端三档；旧版模式：点击下方「添加情景」手工填写至少两档。</td></tr>';
   return rows.map((scenario, index) => `
     <tr>
       <td><input class="bottom-scenario-label" data-index="${index}" value="${_xksEscape(scenario.label || '')}" placeholder="如合理情景" /></td>
       <td><input class="bottom-scenario-yield" data-index="${index}" type="number" step="0.1" value="${_xksEscape(scenario.yield_pct ?? '')}" placeholder="必填" /></td>
-      <td>${scenario.spread_bps != null ? `+${Number(scenario.spread_bps).toFixed(0)} bp` : '—'}</td>
+      <td>${scenario.spread_bps != null ? `+${Number(scenario.spread_bps)} bp` : '—'}</td>
+      <td><button type="button" class="bottom-remove-flow" onclick="this.closest('tr').remove()">删除</button></td>
     </tr>`).join('');
 }
 
@@ -1153,11 +1180,14 @@ function _bottomCashflowRows(cashflows) {
 
 function renderBottomResult(calculation) {
   if (!calculation) return '<div class="bottom-empty-result">请先填写可靠的动态曲线基准，保存后生成基准、压力、极端三个理性底部。</div>';
+  const _distance = (dist, pct) => dist != null && pct != null
+    ? `距底 ${Number(dist).toFixed(2)}，回撤 ${Number(pct).toFixed(2)}%`
+    : '无当前价格';
   const rows = (calculation.rational_bottom_scenarios || []).map(item => `
     <tr>
-      <td>${_xksEscape(item.label)}<br><small>目标 ${Number(item.target_yield_pct).toFixed(2)}%${item.spread_bps != null ? `（+${Number(item.spread_bps).toFixed(0)}bp）` : ''}</small></td>
-      <td>${Number(item.pretax_rational_bottom_price).toFixed(2)}<br><small>${item.pretax_distance != null ? `距底 ${Number(item.pretax_distance).toFixed(2)}，回撤 ${Number(item.pretax_downside_pct).toFixed(2)}%` : '无当前价格'}</small></td>
-      <td>${item.after_tax_fee_rational_bottom_price != null ? `${Number(item.after_tax_fee_rational_bottom_price).toFixed(2)}<br><small>距底 ${Number(item.after_tax_fee_distance).toFixed(2)}，回撤 ${Number(item.after_tax_fee_downside_pct).toFixed(2)}%</small>` : '<span class="bottom-muted">税费资料不完整</span>'}</td>
+      <td>${_xksEscape(item.label)}<br><small>目标 ${Number(item.target_yield_pct).toFixed(2)}%${item.spread_bps != null ? `（+${Number(item.spread_bps)}bp）` : ''}</small></td>
+      <td>${Number(item.pretax_rational_bottom_price).toFixed(2)}<br><small>${_distance(item.pretax_distance, item.pretax_downside_pct)}</small></td>
+      <td>${item.after_tax_fee_rational_bottom_price != null ? `${Number(item.after_tax_fee_rational_bottom_price).toFixed(2)}<br><small>${_distance(item.after_tax_fee_distance, item.after_tax_fee_downside_pct)}</small>${item.net_note ? `<br><small class="bottom-muted">${_xksEscape(item.net_note)}</small>` : ''}` : '<span class="bottom-muted">税费资料不完整</span>'}</td>
     </tr>`).join('');
   const sentimental = calculation.sentimental || {};
   const market = calculation.market || {};
@@ -1174,6 +1204,7 @@ function renderBottomResult(calculation) {
 function renderBottomAnalysisCalc(d, saved) {
   const mount = document.getElementById('bottomAnalysisMount');
   if (!mount) return;
+  d = d || {};
   _bottomBondInfo = d;
   const savedAnalysis = saved && Object.keys(saved).length ? saved : {};
   _bottomSavedAnalysis = savedAnalysis;
@@ -1216,7 +1247,8 @@ function renderBottomAnalysisCalc(d, saved) {
     </div>
     <div class="bottom-subtitle">理性底部：至少两个目标收益率情景</div>
     <div class="bottom-history-anchor">动态模式会根据曲线基准自动生成三档；历史3%/3.5%/4%只作为历史参照，不作为当前默认值。</div>
-    <table class="bottom-scenario-table"><thead><tr><th>情景名称</th><th>目标收益率（%）</th><th>风险推演利差</th></tr></thead><tbody id="bottomScenarioBody">${_bottomScenarioRows(scenarios)}</tbody></table>
+    <table class="bottom-scenario-table"><thead><tr><th>情景名称</th><th>目标收益率（%）</th><th>风险推演利差</th><th></th></tr></thead><tbody id="bottomScenarioBody">${_bottomScenarioRows(scenarios)}</tbody></table>
+    <button type="button" id="bottomAddScenarioBtn" class="bottom-add-flow" onclick="addBottomScenarioRow()">＋ 添加情景</button>
     <div class="bottom-subtitle">逐笔现金流（已根据付息信息自动填入；税额和费用默认0，可人工修正）</div>
     <div class="bottom-flow-wrap"><table class="bottom-flow-table"><thead><tr><th>日期</th><th>金额</th><th>类型</th><th>含末期利息</th><th>税额</th><th>费用</th><th></th></tr></thead><tbody id="bottomCashflowBody">${_bottomCashflowRows(cashflows)}</tbody></table></div>
     <button type="button" class="bottom-add-flow" onclick="addBottomCashflowRow()">＋ 添加现金流</button>
@@ -1239,8 +1271,19 @@ function renderBottomAnalysisCalc(d, saved) {
 function toggleBottomYieldPolicy() {
   const policy = document.getElementById('bottomYieldPolicy')?.value;
   const fields = document.getElementById('bottomDynamicFields');
-  if (fields) fields.style.display = policy === 'dynamic_market_curve' ? '' : 'none';
-  previewBottomScenarios();
+  const isDynamic = policy === 'dynamic_market_curve';
+  if (fields) fields.style.display = isDynamic ? '' : 'none';
+  // 动态模式的三档由曲线基准生成，手工加行会被后端覆盖；旧版模式必须给出添加入口，
+  // 否则情景表为空，提交必被「至少需要两个目标收益率情景」拒掉。
+  const addBtn = document.getElementById('bottomAddScenarioBtn');
+  if (addBtn) addBtn.style.display = isDynamic ? 'none' : '';
+  if (isDynamic) {
+    previewBottomScenarios();
+    return;
+  }
+  // 切回旧版模式时清掉动态预览留下的三档，不能当成人工填写的情景提交
+  const body = document.getElementById('bottomScenarioBody');
+  if (body) body.innerHTML = _bottomScenarioRows(_bottomSavedAnalysis.target_yield_scenarios || []);
 }
 
 function previewBottomScenarios() {
@@ -1269,11 +1312,27 @@ function addBottomCashflowRow() {
   body.appendChild(holder.firstElementChild);
 }
 
+function addBottomScenarioRow() {
+  const body = document.getElementById('bottomScenarioBody');
+  if (!body) return;
+  // 占位提示行没有 .bottom-scenario-label，先清掉再追加
+  if (!body.querySelector('.bottom-scenario-label')) body.innerHTML = '';
+  const holder = document.createElement('tbody');
+  holder.innerHTML = _bottomScenarioRows([{ label: '', yield_pct: '' }]);
+  body.appendChild(holder.firstElementChild);
+}
+
 function _collectBottomAnalysis() {
-  const scenarios = Array.from(document.querySelectorAll('.bottom-scenario-label')).map((label, index) => ({
-    label: label.value.trim(),
-    yield_pct: document.querySelectorAll('.bottom-scenario-yield')[index].value === '' ? null : Number(document.querySelectorAll('.bottom-scenario-yield')[index].value),
-  }));
+  // 按行取值：标签和收益率两个 NodeList 分别取下标时，占位行或删行会让两者错位
+  const scenarios = Array.from(document.querySelectorAll('#bottomScenarioBody tr')).map(row => {
+    const labelEl = row.querySelector('.bottom-scenario-label');
+    const yieldEl = row.querySelector('.bottom-scenario-yield');
+    if (!labelEl || !yieldEl) return null;
+    return {
+      label: labelEl.value.trim(),
+      yield_pct: yieldEl.value === '' ? null : Number(yieldEl.value),
+    };
+  }).filter(Boolean);
   const cashFlows = Array.from(document.querySelectorAll('#bottomCashflowBody tr')).map(row => {
     const tax = row.querySelector('.bottom-flow-tax').value;
     const fee = row.querySelector('.bottom-flow-fee').value;
@@ -1345,12 +1404,13 @@ async function loadBottomAnalysis(bondCode) {
   try {
     const res = await fetch(`/api/xiaokashu_review?bond_code=${encodeURIComponent(bondCode)}`);
     const json = await res.json();
-    if (json.success && _bottomBondCode === bondCode) {
-      renderBottomAnalysisCalc(_bottomBondInfo || {}, json.bottom_analysis || {});
-      _bottomAnalysisLoaded = true;
-    }
+    if (_bottomBondCode !== bondCode) return;   // 已经切到别的债，丢弃这次响应
+    renderBottomAnalysisCalc(_bottomBondInfo || {}, (json.success && json.bottom_analysis) || {});
+    _bottomAnalysisLoaded = true;
   } catch (e) {
     console.warn('[bottom-analysis] 加载失败', e);
+    // 取不到已保存数据也要把面板渲染出来，否则整块功能不可见
+    if (_bottomBondCode === bondCode) renderBottomAnalysisCalc(_bottomBondInfo || {}, {});
   }
 }
 
@@ -1367,7 +1427,7 @@ async function saveBottomAnalysis() {
       alert('底部计算失败：' + (json.message || '资料校验失败'));
       return;
     }
-    renderBottomAnalysisCalc(_bottomBondInfo, json.bottom_analysis || {});
+    renderBottomAnalysisCalc(_bottomBondInfo || {}, json.bottom_analysis || {});
     _xiaokashuLoaded = false;
     alert('三个底部数据已保存并计算');
   } catch (e) {
@@ -1385,7 +1445,7 @@ async function resetBottomAnalysis() {
       alert('重置失败：' + (json.message || ''));
       return;
     }
-    renderBottomAnalysisCalc(_bottomBondInfo, {});
+    renderBottomAnalysisCalc(_bottomBondInfo || {}, {});
     _xiaokashuLoaded = false;
   } catch (e) {
     alert('重置失败：' + e.message);

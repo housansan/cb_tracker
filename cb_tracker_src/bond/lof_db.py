@@ -53,14 +53,17 @@ def get_lof_conn() -> sqlite3.Connection:
 
 def _term_to_days(text: str) -> int:
     """
-    将期限文本转为天数，'年' 按 365 天折算。
-      '7天' → 7   '1年' → 365   '2年' → 730   '180天' → 180
+    将期限文本转为天数，'年' 按 365 天、'个月' 按 30 天折算，'天' 与 '日' 等价。
+      '7天' → 7   '7日' → 7   '1年' → 365   '2年' → 730   '6个月' → 180
     """
     text = text.strip()
     m = re.search(r'(\d+(?:\.\d+)?)\s*年', text)
     if m:
         return int(round(float(m.group(1)) * 365))
-    m = re.search(r'(\d+(?:\.\d+)?)\s*天', text)
+    m = re.search(r'(\d+(?:\.\d+)?)\s*个?月', text)
+    if m:
+        return int(round(float(m.group(1)) * 30))
+    m = re.search(r'(\d+(?:\.\d+)?)\s*[天日]', text)
     if m:
         return int(round(float(m.group(1))))
     return 0
@@ -113,20 +116,20 @@ def _parse_term_range(term: str) -> tuple:
     """
     将单个「适用期限」文本解析为 (min_day, max_day)。
     规则（不依赖精确比较词）：
-      - 抽取文本中所有「数字+天/年」边界，按出现顺序转成天数
+      - 抽取文本中所有「数字+天/日/月/年」边界，按出现顺序转成天数
       - 两个边界 → (小, 大)
-      - 一个边界 + 含“小于” → (0, 边界)
+      - 一个边界 + 含“小于”/“少于” → (0, 边界)
       - 一个边界 + 含“大于” → (边界, None)
       - 无数字边界（如“持有满一个封闭期”）→ (None, None) 表示无法量化
     """
-    # 依次抽取形如 “7天” “1年” 的边界（保留顺序）
-    bounds = [_term_to_days(m.group(0)) for m in re.finditer(r'\d+(?:\.\d+)?\s*[天年]', term)]
+    # 依次抽取形如 “7天” “7日” “6个月” “1年” 的边界（保留顺序）
+    bounds = [_term_to_days(m.group(0)) for m in re.finditer(r'\d+(?:\.\d+)?\s*(?:个?月|[天日年])', term)]
     if len(bounds) >= 2:
         lo, hi = bounds[0], bounds[1]
         return (min(lo, hi), max(lo, hi))
     if len(bounds) == 1:
         b = bounds[0]
-        if "小于" in term and "大于" not in term:
+        if ("小于" in term or "少于" in term) and "大于" not in term:
             return (0, b)
         if "大于" in term:
             return (b, None)
