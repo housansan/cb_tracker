@@ -10,11 +10,10 @@
   - 港股：datacenter.eastmoney.com / RPT_HKF10_FN_MAININDICATOR（最新财报期 PE/PB）
 """
 import math
-import time
 import logging
 from datetime import datetime, timedelta
 
-import requests
+from bond.http_client import get_json
 
 logger = logging.getLogger("bond_history")
 
@@ -108,18 +107,10 @@ def fetch_hk_industry_list() -> list:
 
 def _get_json(url, params):
     """带重试的 GET 请求，返回解析后的 JSON"""
-    last_err = None
-    for attempt in range(1, _RETRY_TIMES + 1):
-        try:
-            resp = requests.get(url, params=params, timeout=_REQUEST_TIMEOUT)
-            resp.raise_for_status()
-            return resp.json()
-        except Exception as e:
-            last_err = e
-            logger.warning("[screener] 请求失败 第%d/%d次 err=%s", attempt, _RETRY_TIMES, e)
-            if attempt < _RETRY_TIMES:
-                time.sleep(_RETRY_DELAY)
-    raise last_err
+    return get_json(
+        url, params=params, timeout=_REQUEST_TIMEOUT,
+        retries=_RETRY_TIMES, retry_delay=_RETRY_DELAY,
+    )
 
 
 def _safe_float(v):

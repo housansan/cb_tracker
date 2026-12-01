@@ -6,9 +6,9 @@ from functools import wraps
 
 import akshare as ak
 import pandas as pd
-import requests
 
 from bond.cache import get_cache, set_cache, write_local_cache
+from bond.http_client import get_json
 from config import NETWORK_CONFIG
 
 logger = logging.getLogger("bond_history")
@@ -138,8 +138,7 @@ def fetch_iss_amt_history(bond_code: str) -> pd.DataFrame:
     try:
         url = f"https://www.jisilu.cn/data/cbnew/detail_hist/{pure}"
         headers = {"User-Agent": "Mozilla/5.0", "Referer": "https://www.jisilu.cn/"}
-        r = requests.get(url, headers=headers, timeout=10, proxies=_PROXIES)
-        data = r.json()
+        data = get_json(url, headers=headers, timeout=10, proxies=_PROXIES)
         rows = data.get("rows", [])
         if rows:
             records = []
@@ -220,9 +219,10 @@ def fetch_all_cb_remaining() -> dict:
                 "fs": "b:MK0354",
                 "fields": "f12,f14,f2,f20",
             }
-            r = requests.get(url, params=params, headers=headers, timeout=10,
-                             proxies=_PROXIES)
-            data = r.json().get("data", {})
+            data = get_json(
+                url, params=params, headers=headers, timeout=10,
+                proxies=_PROXIES, retries=3, retry_delay=0.5,
+            ).get("data", {})
             if not data:
                 break
             total = data.get("total", 0)
