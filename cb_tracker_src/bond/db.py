@@ -779,6 +779,7 @@ _STOCK_DAILY_INSERT_FIELDS = ["stock_code", "trade_date"] + _STOCK_DAILY_UPSERT_
 _DAILY_INSERT_FIELDS = ["bond_code", "trade_date"] + _DAILY_UPSERT_FIELDS
 
 
+@_serialized_write
 def upsert_daily(data: dict) -> None:
     """
     插入或更新一条日线记录（以 bond_code + trade_date 为唯一键）。
@@ -930,6 +931,7 @@ def count_daily(bond_code: Optional[int] = None) -> int:
 
 # ── t_stock_daily CRUD ────────────────────────────────────────────────────────
 
+@_serialized_write
 def upsert_stock_daily(data: dict) -> None:
     """插入或更新一条正股日线记录（以 stock_code + trade_date 为唯一键）。"""
     import datetime
