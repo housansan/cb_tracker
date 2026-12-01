@@ -12,6 +12,7 @@ from bond.fetch import fetch_all_cb_remaining
 from bond.history import build_cashflows_from_coupon_info
 from bond.calc import calc_ytm
 from bond.db import _parse_redeem_price
+from bond.api_utils import normalize_api_date, normalize_bond_code
 from bond.xiaokashu_screener import enrich_xiaokashu_screens
 from bond.xiaokashu_review import (
     REVIEW_VERSION,
@@ -38,6 +39,7 @@ import time
 # proxy = "system"  → 保留系统代理环境变量，不做任何修改
 # proxy = "http://…" → 强制指定代理地址
 import requests as _requests
+from functools import wraps
 
 _proxy_cfg = NETWORK_CONFIG.get("proxy", "")
 
@@ -123,15 +125,18 @@ logger = logging.getLogger("app")
 
 app = Flask(__name__)
 
+
 # ── 首次启动自动更新选股数据 ─────────────────────────────────────────────────────
 _screener_update_running = False  # 全局更新状态标记
+_screener_update_lock = threading.Lock()
 
 def _trigger_screener_update(market: str = "both") -> None:
     global _screener_update_running
-    if _screener_update_running:
-        logger.info("[startup] 选股更新已在运行，跳过")
-        return
-    _screener_update_running = True
+    with _screener_update_lock:
+        if _screener_update_running:
+            logger.info("[screener_update] 选股更新已在运行，跳过")
+            return
+        _screener_update_running = True
 
     def _do():
         global _screener_update_running
@@ -302,6 +307,18 @@ _price_cache = {
     "expire_at": None,
 }
 _PRICE_CACHE_TTL = 3600  # 1 小时
+_price_fetch_lock = threading.Lock()
+
+
+def _singleflight(lock):
+    """Prevent concurrent requests from refreshing the same market snapshot."""
+    def decorate(func):
+        @wraps(func)
+        def wrapped(*args, **kwargs):
+            with lock:
+                return func(*args, **kwargs)
+        return wrapped
+    return decorate
 
 
 def _fetch_spot_prices(codes: set) -> dict:
@@ -337,6 +354,7 @@ def _fetch_spot_prices(codes: set) -> dict:
         return {}
 
 
+@_singleflight(_price_fetch_lock)
 def _get_price_map() -> dict:
     """获取全市场实时价格 map，优先读缓存（1小时内有效）"""
     now = datetime.now()
@@ -711,13 +729,15 @@ def api_history():
       start_date - 开始日期 YYYYMMDD
       end_date   - 结束日期 YYYYMMDD
     """
-    bond_code = request.args.get("bond_code", "").strip()
-    start_date = request.args.get("start_date", "").strip()
-    end_date = request.args.get("end_date", "").strip()
-
-    if not bond_code:
-        logger.warning("[/api/history] 请求缺少 bond_code 参数")
-        return jsonify({"success": False, "message": "请输入可转债代码"}), 400
+    try:
+        bond_code = normalize_bond_code(request.args.get("bond_code", ""))
+        start_date = normalize_api_date(request.args.get("start_date", ""), "start_date")
+        end_date = normalize_api_date(request.args.get("end_date", ""), "end_date")
+        if start_date and end_date and start_date > end_date:
+            raise ValueError("start_date 不能晚于 end_date")
+    except ValueError as exc:
+        logger.warning("[/api/history] 参数无效：%s", exc)
+        return jsonify({"success": False, "message": str(exc)}), 400
 
     logger.info("[/api/history] 请求历史数据 bond_code=%s start=%s end=%s", bond_code, start_date or "(auto)", end_date or "(auto)")
 
@@ -753,10 +773,11 @@ def api_bond_info():
     参数：bond_code - 可转债代码，如 113050
     策略：先查 DB，updated_at 在 24 小时内则直接返回；否则请求接口并 upsert DB
     """
-    bond_code = request.args.get("bond_code", "").strip()
-    if not bond_code:
-        logger.warning("[/api/bond_info] 请求缺少 bond_code 参数")
-        return jsonify({"success": False, "message": "请输入可转债代码"}), 400
+    try:
+        bond_code = normalize_bond_code(request.args.get("bond_code", ""))
+    except ValueError as exc:
+        logger.warning("[/api/bond_info] 参数无效：%s", exc)
+        return jsonify({"success": False, "message": str(exc)}), 400
 
     # ── 尝试从 DB 读取 ────────────────────────────────────────────────────────
     try:
@@ -862,10 +883,11 @@ def api_bond_adj_logs():
     查询可转债转股价格调整记录（集思录）
     参数：bond_code - 可转债代码，如 127099
     """
-    bond_code = request.args.get("bond_code", "").strip()
-    if not bond_code:
-        logger.warning("[/api/bond_adj_logs] 请求缺少 bond_code 参数")
-        return jsonify({"success": False, "message": "请输入可转债代码"}), 400
+    try:
+        bond_code = normalize_bond_code(request.args.get("bond_code", ""))
+    except ValueError as exc:
+        logger.warning("[/api/bond_adj_logs] 参数无效：%s", exc)
+        return jsonify({"success": False, "message": str(exc)}), 400
 
     logger.info("[/api/bond_adj_logs] 请求转股价调整记录 bond_code=%s", bond_code)
     records = get_bond_adj_logs(bond_code)

@@ -1,6 +1,8 @@
 import os
 import json
 import logging
+import tempfile
+import threading
 from datetime import date
 
 logger = logging.getLogger("bond_history")
@@ -10,6 +12,7 @@ logger = logging.getLogger("bond_history")
 # 缓存当天有效，次日自动失效
 # -------------------------------------------------------
 _cache: dict = {}
+_cache_lock = threading.RLock()
 
 # -------------------------------------------------------
 # 本地文件缓存目录（从 config.py 读取，不存在则使用默认值）
@@ -27,7 +30,7 @@ def ensure_cache_dir():
     os.makedirs(_LOCAL_CACHE_DIR, exist_ok=True)
 
 
-def local_cache_path(cache_key: str) -> str:
+def local_cache_path(cache_key: str, *, create_dir: bool = False) -> str:
     """
     根据 cache_key 生成本地文件路径，按前缀分类存放到子目录：
       hist_full      -> kline/       （K线全量历史）
@@ -51,7 +54,8 @@ def local_cache_path(cache_key: str) -> str:
             break
     safe_key = cache_key.replace(":", "_")
     target_dir = os.path.join(_LOCAL_CACHE_DIR, sub_dir)
-    os.makedirs(target_dir, exist_ok=True)
+    if create_dir:
+        os.makedirs(target_dir, exist_ok=True)
     return os.path.join(target_dir, f"{safe_key}.json")
 
 
@@ -78,27 +82,44 @@ def write_local_cache(cache_key: str, data) -> None:
     将数据写入本地文件缓存。
     data 可以是 list 或 dict（DataFrame 请先转为 records list）。
     """
-    path = local_cache_path(cache_key)
+    path = local_cache_path(cache_key, create_dir=True)
+    target_dir = os.path.dirname(path)
+    temp_path = None
     try:
-        with open(path, "w", encoding="utf-8") as f:
+        # 同目录临时文件 + 原子替换，避免进程中断留下半截 JSON。
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", dir=target_dir,
+            prefix=".cache-", suffix=".tmp", delete=False
+        ) as f:
+            temp_path = f.name
             json.dump(data, f, ensure_ascii=False, indent=2)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(temp_path, path)
         logger.info("[本地文件缓存写入] %s -> %s", cache_key, path)
     except Exception as e:
         logger.warning("写入本地缓存失败 [%s]：%s", cache_key, e)
+        if temp_path:
+            try:
+                os.unlink(temp_path)
+            except OSError:
+                pass
 
 
 def get_cache(key: str):
     """获取缓存，若不存在或已过期（非今天）则返回 None"""
-    entry = _cache.get(key)
-    if entry is None:
-        return None
-    cached_date, data = entry
-    if cached_date != date.today():
-        del _cache[key]
-        return None
-    return data
+    with _cache_lock:
+        entry = _cache.get(key)
+        if entry is None:
+            return None
+        cached_date, data = entry
+        if cached_date != date.today():
+            del _cache[key]
+            return None
+        return data
 
 
 def set_cache(key: str, data) -> None:
     """写入缓存，附带今天的日期"""
-    _cache[key] = (date.today(), data)
+    with _cache_lock:
+        _cache[key] = (date.today(), data)

@@ -15,6 +15,8 @@ import re
 import sqlite3
 import logging
 import json
+import threading
+from functools import wraps
 from typing import Optional
 
 logger = logging.getLogger(__name__)
@@ -26,6 +28,16 @@ _USER_DB_FILENAME = "user.db"
 # 全局连接（懒初始化）
 _conn: Optional[sqlite3.Connection] = None
 _user_conn: Optional[sqlite3.Connection] = None
+_write_lock = threading.RLock()
+
+
+def _serialized_write(func):
+    """Serialize SQLite writes shared by request and background threads."""
+    @wraps(func)
+    def wrapped(*args, **kwargs):
+        with _write_lock:
+            return func(*args, **kwargs)
+    return wrapped
 
 
 # ── 建表 DDL ──────────────────────────────────────────────────────────────────
@@ -132,6 +144,7 @@ def init_db(db_dir: str) -> None:
 
     _conn = sqlite3.connect(db_path, check_same_thread=False)
     _conn.row_factory = sqlite3.Row          # 查询结果支持按列名访问
+    _conn.execute("PRAGMA busy_timeout=30000")
     _conn.execute("PRAGMA journal_mode=WAL")  # 提升并发读性能
     _conn.execute("PRAGMA foreign_keys=ON")
 
@@ -228,6 +241,7 @@ def init_user_db(db_dir: str) -> None:
 
     _user_conn = sqlite3.connect(db_path, check_same_thread=False)
     _user_conn.row_factory = sqlite3.Row
+    _user_conn.execute("PRAGMA busy_timeout=30000")
     _user_conn.execute("PRAGMA journal_mode=WAL")
     _user_conn.execute("PRAGMA foreign_keys=ON")
 
@@ -270,6 +284,7 @@ _UPSERT_FIELDS = [
 _INSERT_FIELDS = ["bond_code"] + _UPSERT_FIELDS
 
 
+@_serialized_write
 def upsert_bond(data: dict) -> None:
     """
     插入或更新一条债券记录（以 bond_code 为唯一键）。
@@ -327,6 +342,7 @@ def upsert_bond(data: dict) -> None:
     conn.commit()
 
 
+@_serialized_write
 def upsert_bonds(data_list: list[dict]) -> int:
     """
     批量 upsert，返回处理条数。
@@ -797,6 +813,7 @@ def upsert_daily(data: dict) -> None:
     conn.commit()
 
 
+@_serialized_write
 def upsert_daily_batch(data_list: list[dict]) -> int:
     """
     批量 upsert 日线记录，返回处理条数。
@@ -931,6 +948,7 @@ def upsert_stock_daily(data: dict) -> None:
     conn.commit()
 
 
+@_serialized_write
 def upsert_stock_daily_batch(data_list: list[dict]) -> int:
     """批量 upsert 正股日线记录，返回处理条数。"""
     import datetime
@@ -1069,6 +1087,7 @@ def history_df_to_daily_rows(bond_code: str, df) -> list:
 
 # ── 正股财务 CRUD ──────────────────────────────────────────────────────────────
 
+@_serialized_write
 def upsert_stock_financials(stock_code: str, profile_json: str, annual_json: str, quarterly_json: str) -> None:
     """
     插入或更新正股财务数据（以 stock_code 为唯一键）。
@@ -1175,6 +1194,7 @@ END;
 
 # ── t_user_bond CRUD（持仓）────────────────────────────────────────────────────
 
+@_serialized_write
 def upsert_position(bond_code: int, bond_name: str, cost_price: float, quantity: int) -> None:
     import datetime as _dt
     now = _dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
@@ -1192,6 +1212,7 @@ def upsert_position(bond_code: int, bond_name: str, cost_price: float, quantity:
     conn.commit()
 
 
+@_serialized_write
 def delete_position(bond_code: int) -> None:
     conn = get_user_conn()
     # 无笔记则删整条，有笔记则只清持仓字段
@@ -1217,6 +1238,7 @@ def query_positions() -> list:
 
 # ── t_alert CRUD ──────────────────────────────────────────────────────────────
 
+@_serialized_write
 def add_alert(bond_code: int, alert_type: str, operator: str, threshold: float) -> int:
     import datetime as _dt
     now = _dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
@@ -1230,6 +1252,7 @@ def add_alert(bond_code: int, alert_type: str, operator: str, threshold: float) 
     return cur.lastrowid
 
 
+@_serialized_write
 def delete_alert(alert_id: int) -> None:
     conn = get_user_conn()
     conn.execute("DELETE FROM t_alert WHERE id = ?", (alert_id,))
@@ -1247,6 +1270,7 @@ def query_alerts(bond_code: int = None) -> list:
 
 # ── t_user_bond CRUD（笔记）────────────────────────────────────────────────────
 
+@_serialized_write
 def upsert_note(bond_code: int, content: str) -> None:
     import datetime as _dt
     now = _dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
@@ -1261,6 +1285,7 @@ def upsert_note(bond_code: int, content: str) -> None:
     conn.commit()
 
 
+@_serialized_write
 def delete_note(bond_code: int) -> None:
     conn = get_user_conn()
     # 无持仓则删整条，有持仓则只清笔记字段
@@ -1288,6 +1313,7 @@ def query_note(bond_code: int):
 
 # ── 小卡叔 SOP CRUD ──────────────────────────────────────────────────────────
 
+@_serialized_write
 def upsert_xiaokashu_review(
     bond_code: str,
     version: str,
@@ -1353,6 +1379,7 @@ def query_xiaokashu_review(bond_code: str, version: str):
     return result
 
 
+@_serialized_write
 def delete_xiaokashu_review(bond_code: str, version: str) -> None:
     conn = get_user_conn()
     conn.execute(

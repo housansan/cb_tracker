@@ -1,6 +1,8 @@
 import math
 import time
 import logging
+import threading
+from functools import wraps
 
 import akshare as ak
 import pandas as pd
@@ -10,6 +12,18 @@ from bond.cache import get_cache, set_cache, write_local_cache
 from config import NETWORK_CONFIG
 
 logger = logging.getLogger("bond_history")
+_remaining_fetch_lock = threading.Lock()
+
+
+def _singleflight(lock):
+    """Prevent concurrent callers from issuing the same full-market request."""
+    def decorate(func):
+        @wraps(func)
+        def wrapped(*args, **kwargs):
+            with lock:
+                return func(*args, **kwargs)
+        return wrapped
+    return decorate
 
 # 根据配置构建 requests 的 proxies 参数
 # proxy = ""         → {"http": None, "https": None}，忽略系统代理，直连目标服务器
@@ -154,6 +168,7 @@ def fetch_iss_amt_history(bond_code: str) -> pd.DataFrame:
     return pd.DataFrame()
 
 
+@_singleflight(_remaining_fetch_lock)
 def fetch_all_cb_remaining() -> dict:
     """
     一次性获取全市场所有已上市可转债的剩余规模（亿元）。

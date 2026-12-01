@@ -12,12 +12,14 @@ import re
 import json
 import sqlite3
 import logging
+import threading
 from typing import Optional
 
 logger = logging.getLogger("bond_history")
 
 _LOF_DB_FILENAME = "lof.db"
 _lof_conn: Optional[sqlite3.Connection] = None
+_lof_lock = threading.RLock()
 
 _DDL_LOF_FEE = """
 CREATE TABLE IF NOT EXISTS t_lof_fee (
@@ -38,6 +40,7 @@ def init_lof_db(db_dir: str) -> None:
     db_path = os.path.join(db_dir, _LOF_DB_FILENAME)
     _lof_conn = sqlite3.connect(db_path, check_same_thread=False)
     _lof_conn.row_factory = sqlite3.Row
+    _lof_conn.execute("PRAGMA busy_timeout=30000")
     _lof_conn.execute("PRAGMA journal_mode=WAL")
     _lof_conn.executescript(_DDL_LOF_FEE)
     logger.info("[lof_db] LOF 数据库已初始化：%s", db_path)
@@ -165,33 +168,35 @@ def upsert_lof_fee(code: str, fund_name: str, tiers: list) -> None:
     """插入/更新一只 LOF 的赎回费数据"""
     import datetime as _dt
     now = _dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    conn = get_lof_conn()
-    conn.execute("""
-        INSERT INTO t_lof_fee (code, fund_name, fee_tiers, free_days, short_fee, updated_at)
-        VALUES (:code, :fund_name, :fee_tiers, :free_days, :short_fee, :updated_at)
-        ON CONFLICT(code) DO UPDATE SET
-            fund_name  = excluded.fund_name,
-            fee_tiers  = excluded.fee_tiers,
-            free_days  = excluded.free_days,
-            short_fee  = excluded.short_fee,
-            updated_at = excluded.updated_at
-    """, {
-        "code": code,
-        "fund_name": fund_name,
-        "fee_tiers": json.dumps(tiers, ensure_ascii=False),
-        "free_days": compute_free_days(tiers),
-        "short_fee": compute_short_fee(tiers),
-        "updated_at": now,
-    })
-    conn.commit()
+    with _lof_lock:
+        conn = get_lof_conn()
+        conn.execute("""
+            INSERT INTO t_lof_fee (code, fund_name, fee_tiers, free_days, short_fee, updated_at)
+            VALUES (:code, :fund_name, :fee_tiers, :free_days, :short_fee, :updated_at)
+            ON CONFLICT(code) DO UPDATE SET
+                fund_name  = excluded.fund_name,
+                fee_tiers  = excluded.fee_tiers,
+                free_days  = excluded.free_days,
+                short_fee  = excluded.short_fee,
+                updated_at = excluded.updated_at
+        """, {
+            "code": code,
+            "fund_name": fund_name,
+            "fee_tiers": json.dumps(tiers, ensure_ascii=False),
+            "free_days": compute_free_days(tiers),
+            "short_fee": compute_short_fee(tiers),
+            "updated_at": now,
+        })
+        conn.commit()
 
 
 def query_all_lof_fees() -> dict:
     """返回全部赎回费数据 {code: {fee_tiers, free_days, short_fee}}"""
-    conn = get_lof_conn()
-    rows = conn.execute(
-        "SELECT code, fee_tiers, free_days, short_fee FROM t_lof_fee"
-    ).fetchall()
+    with _lof_lock:
+        conn = get_lof_conn()
+        rows = conn.execute(
+            "SELECT code, fee_tiers, free_days, short_fee FROM t_lof_fee"
+        ).fetchall()
     result = {}
     for r in rows:
         tiers = []
@@ -209,6 +214,7 @@ def query_all_lof_fees() -> dict:
 
 def query_existing_lof_codes() -> set:
     """返回已入库的代码集合（供 backfill 断点续跑跳过）"""
-    conn = get_lof_conn()
-    rows = conn.execute("SELECT code FROM t_lof_fee").fetchall()
+    with _lof_lock:
+        conn = get_lof_conn()
+        rows = conn.execute("SELECT code FROM t_lof_fee").fetchall()
     return {r["code"] for r in rows}
